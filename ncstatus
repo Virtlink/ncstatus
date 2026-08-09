@@ -39,9 +39,10 @@ GB = 1024 ** 3
 MB = 1024 ** 2
 SF_DATALESS = 0x40000000          # macOS: file is a cloud-only placeholder
 
-# Verified against NSFileProviderError.h in the macOS SDK. The generic-sounding
-# ones matter most: -2005 is what a server that cannot accept the upload
-# (commonly out of quota or disk) looks like from the client side.
+# Verified against NSFileProviderError.h in the macOS SDK. -2005 is deliberately
+# described without a guess at the cause: it is generic, and it shows up for
+# reasons that have nothing to do with capacity - a 900 MB file uploaded fine
+# while a 9 MB one in the same account kept failing with it.
 FP_ERRORS = {
     -1000: "not authenticated",
     -1001: "filename collision (already exists on server)",
@@ -55,7 +56,7 @@ FP_ERRORS = {
     -2002: "provider translocated",
     -2003: "older extension version running",
     -2004: "newer extension version found",
-    -2005: "cannot synchronize (server refused - often out of space/quota)",
+    -2005: "cannot synchronize (the server refused the operation)",
     -2006: "non-evictable children",
     -2007: "unsynced edits",
     -2008: "non-evictable",

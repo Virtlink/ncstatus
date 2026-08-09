@@ -20,7 +20,14 @@ exponential backoff and eventually marks it `next: never` — it has given up.
 There is no error dialog. The folder still looks complete.
 
 `ncstatus` reads Apple's File Provider daemon, which is what actually schedules
-the sync, and reports what it knows.
+the sync, and reports what it knows. Because it asks the OS rather than scanning
+your files, the whole report takes about **two seconds**.
+
+> **For the File Provider (virtual files) client only.** Modern Nextcloud clients
+> on macOS sync through Apple's File Provider framework, with your files under
+> `~/Library/CloudStorage/`. If you use the older sync method — an ordinary
+> folder anywhere else on disk — this tool has nothing to read and will not
+> report on it.
 
 ```
 $ ncstatus
@@ -31,12 +38,12 @@ Nextcloud   /Users/you/Library/CloudStorage/Nextcloud-cloud.example.com-you
  NOT ON SERVER   3 files   1.42 GB   these exist ONLY on this Mac
      1.31 GB    2  Projects/RenderAssets/Interiors
       112 MB    1  Documents/Scans
-  why: create-item → cannot synchronize (server refused - often out of space/quota)
+  why: create-item → cannot synchronize (the server refused the operation)
   2 of them have been GIVEN UP on (no further retries), last tried 21h25m ago
 
 PENDING DELETES  2057 queued against the server
 ERRORS
-      2 x  FP -2005  cannot synchronize (server refused - often out of space/quota)
+      2 x  FP -2005  cannot synchronize (the server refused the operation)
 
 ARCHIVED  1 old sync folder(s) left behind by a domain re-registration, not scanned:
   Nextcloud-cloud.example.com-you (01.01.26 12:00)

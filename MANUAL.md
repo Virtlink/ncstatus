@@ -153,11 +153,13 @@ Apple's `NSFileProviderError` codes, with plain-English names:
 | `-1003` | insufficient quota |
 | `-1004` | server unreachable |
 | `-1005` | no such item (already gone on server) |
-| `-2005` | cannot synchronize — generic; **most often the server refused the upload**, commonly out of space or quota |
+| `-2005` | cannot synchronize — generic; the server refused the operation |
 | `-2010` | excluded from sync (ignore list) |
 
-`-2005` is the one that causes the most confusion. It is not specific, and it is
-what a server that cannot accept an upload looks like from the client side.
+`-2005` causes the most confusion. It is genuinely generic — it means the server
+refused the operation and nothing more. Resist reading a cause into it: it is not
+reliably about capacity. In testing, a 900 MB file uploaded successfully while a
+9 MB file in the same account kept failing with `-2005`.
 
 ### ARCHIVED
 

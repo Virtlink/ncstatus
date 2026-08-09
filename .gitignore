@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .DS_Store
 icons/*@preview.png
+
+# project notes are internal - this repo is PUBLIC
+.claude/
