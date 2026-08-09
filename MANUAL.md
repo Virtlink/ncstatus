@@ -1,0 +1,315 @@
+# ncstatus — manual
+
+- [The problem it solves](#the-problem-it-solves)
+- [Install](#install)
+- [Command reference](#command-reference)
+- [Reading the output](#reading-the-output)
+- [Menu-bar icon (SwiftBar)](#menu-bar-icon-swiftbar)
+- [JSON output](#json-output)
+- [How it works](#how-it-works)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
+
+---
+
+## The problem it solves
+
+Modern macOS Nextcloud clients don't keep an ordinary folder any more. They plug
+into Apple's **File Provider** framework — the same mechanism iCloud Drive and
+Dropbox use — and your files live under `~/Library/CloudStorage/`.
+
+The pieces:
+
+- **`fileproviderd`** — an Apple system daemon. It owns the folder, the database,
+  the scheduling and the retry logic. It is in charge.
+- **The client's File Provider extension** — a plugin the daemon loads, whose job
+  is to speak WebDAV to your server when asked. It does not decide *when*.
+- **The app you see** — largely settings and status.
+
+This matters when sync misbehaves: the interesting state belongs to **Apple's
+daemon**, not to the client. The client's own logs can look perfectly clean while
+the daemon has quietly given up.
+
+### The three states
+
+| State | Bytes on disk | Reported size |
+|---|---|---|
+| Materialized | Yes | Real size |
+| **Dataless** (placeholder) | **None** | **Also the real size** |
+| Never uploaded | Yes | Real size |
+
+That second row causes most of the confusion. A cloud-only file reports its full
+size to everything that asks. `ls -l` says 2 GB. Get Info says 2 GB. Add up a
+folder and the total includes files that aren't there.
+
+The truth lives in two less obvious places: the file's **block count** is zero
+(space reported, none allocated) and macOS sets the **`SF_DATALESS`** flag on it.
+That flag is what `ncstatus --scan` uses to separate real files from placeholders.
+
+### Why sync stops silently
+
+Failed operations are throttled with exponential backoff. Retry intervals stretch
+out and eventually reach `next: 'never'` — permanent throttling. The daemon has
+stopped trying and will not resume on its own. This is deliberate (it avoids
+hammering a server that keeps refusing), but it means **a stalled sync doesn't
+announce itself**. `ncstatus` reports those items explicitly as *given up on*.
+
+### Anything reading a file downloads it
+
+Opening, copying, checksumming, Quick Look, a backup tool walking the tree — any
+read of a placeholder blocks until the bytes arrive. This is why `ncstatus` never
+opens files, and why `--scan` is opt-in.
+
+---
+
+## Install
+
+Requires macOS and Python 3 (system Python is fine). No third-party packages.
+
+```sh
+git clone https://github.com/<you>/ncstatus.git
+cd ncstatus
+./ncstatus
+ln -s "$PWD/ncstatus" /usr/local/bin/ncstatus   # optional
+```
+
+---
+
+## Command reference
+
+| Flag | Meaning |
+|---|---|
+| *(none)* | Summary: progress, stranded files by folder, errors, archived folders |
+| `--files` | List individual stuck files, with real filenames recovered |
+| `--all` | Show every affected folder instead of the top 12 |
+| `--limit N` | Number of folders to show (default 12) |
+| `--limit-files N` | Number of files to show with `--files` (default 40) |
+| `--watch SECS` | Refresh every SECS; adds a live transfer rate and ETA |
+| `--json` | Machine-readable output |
+| `--scan` | Also tally materialized vs cloud-only on disk — **slow**, see below |
+| `--domain UUID` | Pick a domain explicitly (needed if you have more than one) |
+| `--root PATH` | Point at a sync folder explicitly |
+| `--list-domains` | List registered Nextcloud File Provider domains |
+| `--no-color` | Disable ANSI colour (also automatic when piped) |
+
+### On `--watch` and ETA
+
+An ETA needs a **rate**, and a rate needs two samples. `ncstatus` keeps no state
+between runs — deliberately, so it can promise it writes nothing — so a single
+run can only show a percentage. Under `--watch` it samples over time and shows
+both a rate and an ETA.
+
+### On `--scan` being slow
+
+`--scan` walks the whole sync folder. On a File Provider volume every directory
+listing can make the daemon fetch metadata from the server. On a freshly
+re-registered domain this took **over six minutes** in testing. Everything else
+`ncstatus` does is near-instant, so the walk is opt-in rather than default.
+
+---
+
+## Reading the output
+
+### The progress bar
+
+```
+████████████░░░░░░░░░░░░  61.2% 2.68 GB / 4.38 GB
+```
+
+This is the daemon's byte progress through its **current transfer batch** — not
+"your Nextcloud is 61% synced". The denominator is whatever is being moved right
+now, so it moves as work is queued and drained. It answers "how far through what
+it is doing", nothing more.
+
+### NOT ON SERVER
+
+The important section. These files exist **only on this Mac** — the server has no
+copy. If they matter, copy them somewhere outside the sync folder before doing
+anything else, especially before any repair that rebuilds the domain.
+
+Grouped by folder and sorted by size. `--files` lists them individually.
+
+### GIVEN UP
+
+macOS will not retry these. They need the underlying cause fixed and the client
+restarted. Age of the last attempt is shown, because "given up 20 hours ago" and
+"given up 20 seconds ago" mean different things.
+
+### PENDING DELETES
+
+Deletions queued against the server. A large stuck number usually means a big
+folder was deleted and the deletion never finished propagating. Note that
+**deleted files still occupy server quota until the trash is purged** — so a
+stuck delete backlog can be the reason uploads start failing.
+
+### ERRORS
+
+Apple's `NSFileProviderError` codes, with plain-English names:
+
+| Code | Meaning |
+|---|---|
+| `-1000` | not authenticated |
+| `-1001` | filename collision (already exists on server) |
+| `-1003` | insufficient quota |
+| `-1004` | server unreachable |
+| `-1005` | no such item (already gone on server) |
+| `-2005` | cannot synchronize — generic; **most often the server refused the upload**, commonly out of space or quota |
+| `-2010` | excluded from sync (ignore list) |
+
+`-2005` is the one that causes the most confusion. It is not specific, and it is
+what a server that cannot accept an upload looks like from the client side.
+
+### ARCHIVED
+
+When a client upgrade re-registers the File Provider domain, macOS does not
+delete the old folder — it renames it with a timestamp in brackets, e.g.
+`Nextcloud-… (01.01.26 12:00)`, and leaves it behind. Nothing syncs it any more.
+`ncstatus` names these and deliberately **does not walk them**, so a stale 30 GB
+folder costs nothing to have around. Anything still in one exists nowhere else.
+
+---
+
+## Menu-bar icon (SwiftBar)
+
+Optional. Requires [SwiftBar](https://github.com/swiftbar/SwiftBar).
+
+Put a wrapper in your SwiftBar plugin folder (the number is the refresh interval):
+
+```sh
+cat > "$PLUGIN_DIR/ncstatus.60s.sh" <<'EOF'
+#!/bin/bash
+exec "/path/to/ncstatus/swiftbar-plugin.py"
+EOF
+chmod +x "$PLUGIN_DIR/ncstatus.60s.sh"
+```
+
+Then refresh SwiftBar (`open -g "swiftbar://refreshallplugins"`; a newly *added*
+plugin may need SwiftBar restarted).
+
+**60 seconds is the suggested interval.** Each refresh costs a couple of seconds
+of `fileproviderctl`, so a 5-second plugin would be wasteful.
+
+What you get:
+
+- The Nextcloud mark in the bar, **red when files are stranded**, plus the
+  transfer percentage while something is uploading
+- Stranded files grouped by folder — **click a folder to open it in the Finder**,
+  or a file in the submenu to reveal it
+- Pending deletes, error codes and archived folders
+- *Open full report…* runs `ncstatus --files` in Terminal
+
+The plugin has a 45-second timeout on the call, so a wedged daemon cannot wedge
+your menu bar.
+
+### Icons
+
+`icons/ok.png` and `icons/alert.png`, generated by `make_icons.py` (needs Pillow):
+
+```sh
+/usr/bin/python3 make_icons.py
+```
+
+Two knobs at the top of that file: `CONTENT_H` (how much of the bar height the
+mark fills) and `STROKE` (ring weight).
+
+---
+
+## JSON output
+
+`ncstatus --json` emits:
+
+```jsonc
+{
+  "root": "/Users/you/Library/CloudStorage/Nextcloud-…",
+  "uploaded_bytes": 2884988507,          // current transfer batch
+  "upload_total_bytes": 3536903790,
+  "not_on_server": {
+    "files": 3,                          // COUNT
+    "bytes": 1524000000,
+    "gave_up": 2,                        // no further retries
+    "by_folder": { "Projects/Foo": { "files": 2, "bytes": 1400000000 } },
+    "file_list": [                       // individual files
+      { "folder": "Projects/Foo", "name": "scene.blend",
+        "bytes": 891023360, "error": -2005, "gave_up": true }
+    ]
+  },
+  "pending_deletes": 2057,
+  "errors": { "-2005": 2 },
+  "on_disk": null,                       // populated only with --scan
+  "archived_folders": ["Nextcloud-… (01.01.26 12:00)"]
+}
+```
+
+Note `not_on_server.files` is a **count** and `not_on_server.file_list` is the
+**array** — they are separate keys on purpose.
+
+---
+
+## How it works
+
+### Reading the daemon
+
+`fileproviderctl dump <domain>` produces a few megabytes of state. The useful
+sections are:
+
+- `+ reconciliation` — pending operations, pairing the local side against the
+  server side. An entry whose server side is `<unknown>` has **no server
+  counterpart**: it exists only locally.
+- `+ throttling` — failed operations, with error code, attempt count and next
+  retry time (`never` meaning given up).
+- `+ snapshot fs` — the local filesystem tree as the daemon sees it.
+
+### Resolving inodes without walking
+
+The daemon identifies an item's parent by `fileID`, which on APFS is the inode.
+The obvious way back to a path is to walk the tree looking for it — and that is a
+trap: walking a File Provider folder makes the daemon fetch directory metadata
+from the server, which took **6 minutes 38 seconds** on a freshly re-registered
+domain.
+
+macOS can answer directly. `/.vol/<device>/<inode>` addresses a file by id, and
+the `F_GETPATH` fcntl returns its path — **O(1), no server traffic**, and it never
+opens file contents so it cannot trigger a download. Same report, 2.5 seconds.
+
+### Recovering redacted filenames
+
+The dump elides filenames as `0{5}).blend` — first character, count of hidden
+characters, then the literal tail. `--files` recovers the real name by finding the
+single entry in that directory matching both the shape **and** the exact byte
+count. `0{5}).blend` → `001 (4).blend`.
+
+### Choosing the right folder
+
+A Mac can have several Nextcloud folders — an upgrade that re-registers the domain
+leaves the old one behind. Name affinity only breaks ties; what decides is which
+candidate root actually **contains** the resolved paths. The answer is observed,
+not guessed.
+
+---
+
+## Troubleshooting
+
+**"no live Nextcloud folder found"** — every folder present looks archived (a
+timestamp in brackets). Pass `--root` to force one.
+
+**"N domains found - pick one with --domain"** — you have more than one
+registered domain. `--list-domains` shows them.
+
+**"fileproviderctl returned nothing"** — the domain id is wrong, or the daemon is
+not running. Check `--list-domains`.
+
+**The menu-bar item doesn't appear** — SwiftBar needs a restart to notice a newly
+added plugin: `killall SwiftBar && open -a SwiftBar`.
+
+**It reports files as stranded that I know are fine** — they may have uploaded
+since the last run; the state is live. Re-run it.
+
+---
+
+## Limitations
+
+- **macOS only** — it depends on `fileproviderctl` and `/.vol`.
+- **Nextcloud only**, by design. Other providers' folders are left strictly
+  alone; walking a Google Drive or OneDrive tree is slow and can pull data down.
+- **ETA requires `--watch`.**
+- **It reports; it does not fix.** Nothing here changes your sync.

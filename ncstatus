@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""ncstatus - what your macOS cloud sync is actually doing.
+
+Finder shows a cloud folder that always looks complete. It is not: a file can be
+a placeholder that lives only on the server, or it can be sitting on your Mac
+having never been uploaded at all. Both report their full size to `ls`, so
+nothing in the UI distinguishes "safe" from "the only copy exists here".
+
+This reads Apple's File Provider daemon - the thing that actually schedules the
+sync - and reports what it knows: what is queued, what has failed, what the
+daemon has given up on, and which files exist in only one place.
+
+READ-ONLY. It runs `fileproviderctl dump` and lstat()s the sync folder. It never
+opens a file (opening one would trigger a download) and never writes anything.
+
+Nextcloud only, deliberately. The same technique would work for any macOS File
+Provider client, but other providers' folders are left strictly alone: Google
+Drive and OneDrive are network filesystems where merely walking the tree is slow
+and can pull data down. A diagnostic tool must not do that to a folder it was
+never pointed at.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import unicodedata
+from collections import defaultdict
+
+GB = 1024 ** 3
+MB = 1024 ** 2
+SF_DATALESS = 0x40000000          # macOS: file is a cloud-only placeholder
+
+# Verified against NSFileProviderError.h in the macOS SDK. The generic-sounding
+# ones matter most: -2005 is what a server that cannot accept the upload
+# (commonly out of quota or disk) looks like from the client side.
+FP_ERRORS = {
+    -1000: "not authenticated",
+    -1001: "filename collision (already exists on server)",
+    -1002: "sync anchor expired",
+    -1003: "insufficient quota",
+    -1004: "server unreachable",
+    -1005: "no such item (already gone on server)",
+    -1006: "deletion rejected",
+    -1007: "directory not empty",
+    -2001: "provider not found",
+    -2002: "provider translocated",
+    -2003: "older extension version running",
+    -2004: "newer extension version found",
+    -2005: "cannot synchronize (server refused - often out of space/quota)",
+    -2006: "non-evictable children",
+    -2007: "unsynced edits",
+    -2008: "non-evictable",
+    -2009: "version no longer available",
+    -2010: "excluded from sync",
+    -2011: "domain disabled",
+}
+
+
+# --------------------------------------------------------------- formatting --
+class C:
+    """ANSI colours, blanked when the output is not a terminal."""
+    RED = "\033[31m"; YEL = "\033[33m"; GRN = "\033[32m"
+    CYA = "\033[36m"; DIM = "\033[2m"; BLD = "\033[1m"; OFF = "\033[0m"
+
+    @classmethod
+    def disable(cls):
+        for k in ("RED", "YEL", "GRN", "CYA", "DIM", "BLD", "OFF"):
+            setattr(cls, k, "")
+
+
+def human(nbytes):
+    if nbytes >= GB:
+        return "%.2f GB" % (nbytes / GB)
+    if nbytes >= MB:
+        return "%.1f MB" % (nbytes / MB)
+    return "%.0f KB" % (nbytes / 1024.0)
+
+
+def human_time(seconds):
+    if seconds is None or seconds <= 0 or seconds != seconds:  # NaN-safe
+        return "?"
+    seconds = int(seconds)
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm%02ds" % (seconds // 60, seconds % 60)
+    return "%dh%02dm" % (seconds // 3600, (seconds % 3600) // 60)
+
+
+def human_age(epoch):
+    if not epoch:
+        return "?"
+    delta = time.time() - epoch
+    if delta < 0:
+        return "just now"
+    return human_time(delta) + " ago"
+
+
+def bar(fraction, width=24):
+    filled = int(round(max(0.0, min(1.0, fraction)) * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+# ------------------------------------------------------------- domain lookup --
+NEXTCLOUD_CONTAINER = "com.nextcloud.desktopclient"
+NEXTCLOUD_ROOT_PREFIX = "nextcloud"
+
+
+def discover_domains():
+    """[(uuid, container_name)] - registered Nextcloud File Provider domains.
+
+    The client keeps its domain databases under its Group Container, one
+    directory per domain named with the domain's UUID. Reading those names is
+    cheaper and more reliable than dumping every provider to learn their ids -
+    and it keeps us away from other providers entirely.
+    """
+    found = []
+    root = os.path.expanduser("~/Library/Group Containers")
+    for path in glob.glob(os.path.join(root, "*", "File Provider Domains", "*")):
+        name = os.path.basename(path)
+        if not os.path.isdir(path):
+            continue
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", name):
+            continue                      # skips NSFileProviderDomainDefaultIdentifier
+        container = path.split("/Group Containers/")[1].split("/")[0]
+        if NEXTCLOUD_CONTAINER not in container:
+            continue                      # other providers are not ours to touch
+        found.append((name, container))
+    return sorted(found)
+
+
+# macOS renames a disconnected File Provider folder by appending a timestamp in
+# brackets - "Nextcloud-… (08.08.26 22:15)". The folder keeps whatever local
+# files it held, but no running domain owns it any more.
+ARCHIVED_RE = re.compile(r"\s\(\d[\d.:/ -]*\)$")
+
+
+def nextcloud_roots():
+    """(active, archived) Nextcloud sync folders.
+
+    A client upgrade can re-register the domain: macOS then archives the old
+    folder under a timestamped name and creates a fresh one. Those leftovers are
+    real local data and worth knowing about - files stranded there exist nowhere
+    else - but they are nobody's live sync. This tool names them and otherwise
+    does not walk them, so a stale 30 GB folder costs nothing to have around.
+    """
+    base = os.path.expanduser("~/Library/CloudStorage")
+    if not os.path.isdir(base):
+        return [], []
+    active, archived = [], []
+    for entry in sorted(os.listdir(base)):
+        path = os.path.join(base, entry)
+        if not os.path.isdir(path) or not entry.lower().startswith(
+                NEXTCLOUD_ROOT_PREFIX):
+            continue
+        (archived if ARCHIVED_RE.search(entry) else active).append(path)
+    return active, archived
+
+
+def run_dump(domain=None, timeout=180):
+    if not shutil.which("fileproviderctl"):
+        sys.exit("fileproviderctl not found - this tool is macOS only.")
+    cmd = ["fileproviderctl", "dump"] + ([domain] if domain else [])
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True,
+                             timeout=timeout)
+    except subprocess.TimeoutExpired:
+        sys.exit("fileproviderctl timed out after %ds." % timeout)
+    if not out.stdout.strip():
+        sys.exit("fileproviderctl returned nothing%s."
+                 % (" for domain %s" % domain if domain else ""))
+    return out.stdout
+
+
+# -------------------------------------------------------------------- parse --
+ITEM_RE = re.compile(
+    r'^(?P<ind>\s*)<s:docID\((?P<doc>\d+)\)\s+p:fileID\((?P<par>\d+)\)\s+'
+    r'n:"(?P<name>.*?)"\s+(?P<rest>.*)$')
+FAIL_RE = re.compile(
+    r"i:(?:docID|fileID)\((?P<id>\d+)\)\s+(?P<op>[a-z-]+):\s*\U0001F6D1"
+    r".*?last:'(?P<last>\d+)"
+    r".*?next:'(?P<next>[^']*)'"
+    r".*?count:(?P<count>\d+)"
+    r".*?error:'NSError: FP (?P<code>-?\d+)")
+
+
+def section_bounds(lines):
+    """Line index of each '+ section' heading we care about."""
+    idx = {}
+    for i, line in enumerate(lines):
+        for key, pattern in (("recon", r"^\s*\+ reconciliation"),
+                             ("fs", r"^\s*\+ snapshot fs"),
+                             ("fp", r"^\s*\+ snapshot fp")):
+            if key not in idx and re.match(pattern, line):
+                idx[key] = i
+    return idx
+
+
+def parse_dump(text):
+    lines = text.split("\n")
+    idx = section_bounds(lines)
+    recon = idx.get("recon", 0)
+    fs_at = idx.get("fs", len(lines))
+    fp_at = idx.get("fp", len(lines))
+
+    data = {"uploaded": None, "upload_total": None, "fraction": None,
+            "items": {}, "no_server": set(), "failed": {},
+            "pending_deletes": set(), "error_counts": defaultdict(int),
+            "display_name": None}
+
+    for line in lines[:recon or 200]:
+        if data["display_name"] is None:
+            m = re.search(r"\+ display name:\s*(.+)$", line)
+            if m:
+                data["display_name"] = m.group(1).strip()
+        if "upload progress" in line:
+            m = re.search(r"Completed: (\d+) of (\d+)", line)
+            if m:
+                data["uploaded"] = int(m.group(1))
+                data["upload_total"] = int(m.group(2))
+            m = re.search(r"Fraction completed: ([\d.]+)", line)
+            if m:
+                data["fraction"] = float(m.group(1))
+
+    # Reconciliation: each entry pairs the local side against the server side.
+    # "<fp: ... <unknown>>" means the server has no counterpart at all - the
+    # file exists only on this Mac.
+    for line in lines[recon:fs_at]:
+        m = re.search(r"docID\((\d+)\)", line)
+        if not m:
+            continue
+        doc = int(m.group(1))
+        if "<unknown>" in line and "<fp:" in line:
+            data["no_server"].add(doc)
+        if re.search(r"\bdelete:", line):
+            data["pending_deletes"].add(doc)
+
+    # Throttled/failed operations, wherever they appear in the dump.
+    for line in lines:
+        m = FAIL_RE.search(line)
+        if m:
+            code = int(m.group("code"))
+            data["failed"][int(m.group("id"))] = {
+                "op": m.group("op"), "next": m.group("next"),
+                "count": int(m.group("count")), "code": code,
+                "last": int(m.group("last")),
+            }
+            data["error_counts"][code] += 1
+
+    # Local filesystem snapshot: the tree as the daemon sees it on disk.
+    for line in lines[fs_at:fp_at]:
+        m = ITEM_RE.match(line)
+        if not m:
+            continue
+        rest = m.group("rest")
+        size = re.search(r"\bsz:(\d+)", rest)
+        data["items"][int(m.group("doc"))] = {
+            "parent": int(m.group("par")), "name": m.group("name"),
+            "size": int(size.group(1)) if size else 0,
+            "dataless": " dls" in " " + rest,
+        }
+    return data
+
+
+# ------------------------------------------------------------ path resolving --
+F_GETPATH = 50          # <sys/fcntl.h>
+
+
+def path_for_inode(ino, dev):
+    """Absolute path of an inode, without searching for it.
+
+    The daemon identifies an item's parent by fileID, which on APFS is the
+    inode. The obvious way back to a path is to walk the tree looking for it -
+    and that is a trap here: walking a File Provider folder makes the daemon
+    fetch directory metadata from the server, which took SIX AND A HALF MINUTES
+    on a freshly re-registered domain.
+
+    macOS can do it directly instead. /.vol/<device>/<inode> addresses a file by
+    id, and F_GETPATH asks the kernel for its path. O(1), no server traffic, and
+    it never opens file contents - so it cannot trigger a download.
+    """
+    try:
+        fd = os.open("/.vol/%d/%d" % (dev, ino), os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        raw = fcntl.fcntl(fd, F_GETPATH, b"\0" * 1024)
+        return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def rank_roots(roots, container):
+    """Most-likely sync folder first, by matching the provider's bundle id.
+
+    This ordering is not cosmetic. A Mac often has several cloud folders
+    mounted, and some of them - Google Drive, OneDrive - are network
+    filesystems where walking the tree is slow and can pull data down. Never
+    touch another provider's folder just to identify our own.
+    """
+    c = (container or "").lower()
+
+    def score(root):
+        vendor = os.path.basename(root).split("-")[0].lower()
+        return 1 if vendor and vendor in c else 0
+
+    return sorted(roots, key=lambda r: -score(r))
+
+
+def resolve_parents(parents, dev):
+    """{parent inode: absolute path}, skipping any the kernel cannot place."""
+    out = {}
+    for ino in parents:
+        path = path_for_inode(ino, dev)
+        if path:
+            out[ino] = path
+    return out
+
+
+def pick_root(resolved, roots, container):
+    """Whichever candidate root actually contains the resolved paths.
+
+    Name affinity only decides tie-breaks; containment is what decides. That
+    matters when two folders share a name - e.g. after a client upgrade
+    re-registers the domain and archives the old folder beside the new one.
+    Resolving real paths first means the answer is observed, not guessed.
+    """
+    counts = defaultdict(int)
+    for path in resolved.values():
+        for root in roots:
+            if path == root or path.startswith(root + os.sep):
+                counts[root] += 1
+    if counts:
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+    ranked = rank_roots(roots, container)
+    return ranked[0] if ranked else None
+
+
+def unredact(dirpath, pattern, size):
+    """Turn '0{5}).blend' back into '001 (4).blend' by looking on disk.
+
+    The dump elides filenames as <first char>{<n hidden>}<literal tail>. The
+    real name is recoverable: it is the only entry in that directory with the
+    right shape AND the right byte count.
+    """
+    m = re.match(r"^(?P<pre>.*?)\{(?P<n>\d+)\}(?P<suf>.*)$", pattern)
+    if not m or not dirpath:
+        return pattern
+    pre, hidden, suf = m.group("pre"), int(m.group("n")), m.group("suf")
+    want = len(pre) + hidden + len(suf)
+    hits = []
+    try:
+        entries = os.listdir(dirpath)
+    except OSError:
+        return pattern
+    for entry in entries:
+        if len(entry) != want or not entry.startswith(pre) or not entry.endswith(suf):
+            continue
+        try:
+            st = os.lstat(os.path.join(dirpath, entry))
+        except OSError:
+            continue
+        if st.st_size == size:
+            hits.append(entry)
+    return hits[0] if len(hits) == 1 else pattern
+
+
+def scan_root(root):
+    """(materialized, dataless) counts and bytes for the whole sync folder."""
+    mat = dls = 0
+    mat_b = dls_b = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if os.path.basename(dirpath) == ".Trash":
+            dirnames[:] = []
+            continue
+        for name in filenames:
+            if name == ".DS_Store" or name.startswith("._"):
+                continue
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_flags & SF_DATALESS:
+                dls += 1; dls_b += st.st_size
+            else:
+                mat += 1; mat_b += st.st_size
+    return {"materialized": mat, "materialized_bytes": mat_b,
+            "dataless": dls, "dataless_bytes": dls_b}
+
+
+# ------------------------------------------------------------------ analysis --
+def build_report(data, roots, container=None, want_files=False):
+    stuck_ids = data["no_server"] | set(data["failed"])
+    parents = {data["items"][i]["parent"] for i in stuck_ids
+               if i in data["items"]}
+
+    dev = None
+    for candidate in roots:
+        try:
+            dev = os.lstat(candidate).st_dev
+            break
+        except OSError:
+            continue
+    resolved = resolve_parents(parents, dev) if (parents and dev) else {}
+    root = pick_root(resolved, roots, container)
+
+    # Un-redacting reads one directory per affected folder. Fine for a handful
+    # of stuck files, wasteful for thousands - and on a File Provider folder a
+    # directory listing is a server round trip.
+    do_unredact = want_files and len(stuck_ids) <= 200
+
+    rows, unplaced, stranded = [], 0, 0
+    for doc in sorted(stuck_ids):
+        item = data["items"].get(doc)
+        if item is None:
+            unplaced += 1
+            continue
+        dirpath = resolved.get(item["parent"])
+        rel = "?"
+        if dirpath and root:
+            if dirpath == root or dirpath.startswith(root + os.sep):
+                rel = unicodedata.normalize("NFC", os.path.relpath(dirpath, root))
+            else:
+                # Resolved, but outside the live sync folder - e.g. left behind
+                # in an archived domain. Worth saying so rather than pretending
+                # it is a normal relative path.
+                rel = unicodedata.normalize("NFC", dirpath)
+                stranded += 1
+        name = item["name"]
+        if do_unredact and dirpath:
+            name = unredact(dirpath, name, item["size"])
+        rows.append({"folder": rel, "name": name, "size": item["size"],
+                     "dataless": item["dataless"],
+                     "fail": data["failed"].get(doc)})
+
+    by_folder = defaultdict(lambda: {"files": 0, "bytes": 0})
+    for r in rows:
+        by_folder[r["folder"]]["files"] += 1
+        by_folder[r["folder"]]["bytes"] += r["size"]
+
+    return {"root": root, "rows": rows, "by_folder": by_folder,
+            "unplaced": unplaced, "stranded": stranded}
+
+
+# ------------------------------------------------------------------- render --
+def render(data, rep, scan, args, rate=None, archived=()):
+    out = []
+    name = data["display_name"] or "cloud sync"
+    up, tot = data["uploaded"], data["upload_total"]
+
+    out.append("%s%s%s   %s" % (C.BLD, name, C.OFF,
+                                C.DIM + (rep["root"] or "?") + C.OFF))
+    if tot:
+        frac = (data["fraction"] if data["fraction"] is not None
+                else (up / tot if tot else 0))
+        eta = ""
+        if rate:
+            eta = "   ~%s left" % human_time((tot - up) / rate)
+        elif args.watch:
+            eta = "   %smeasuring…%s" % (C.DIM, C.OFF)
+        out.append("%s %s %s / %s%s"
+                   % (bar(frac), ("%5.1f%%" % (frac * 100)),
+                      human(up), human(tot), eta))
+    else:
+        out.append("%sno transfer in progress%s" % (C.DIM, C.OFF))
+    out.append("")
+
+    rows = rep["rows"]
+    n_bytes = sum(r["size"] for r in rows)
+    gave_up = [r for r in rows if r["fail"] and r["fail"]["next"] == "never"]
+
+    if rows:
+        flag = "%s NOT ON SERVER %s" % (C.RED + C.BLD, C.OFF)
+        out.append("%s  %d files   %s   %sthese exist ONLY on this Mac%s"
+                   % (flag, len(rows), human(n_bytes), C.YEL, C.OFF))
+        folders = sorted(rep["by_folder"].items(),
+                         key=lambda kv: -kv[1]["bytes"])
+        shown = folders if args.all else folders[:args.limit]
+        for folder, agg in shown:
+            out.append("  %10s %4d  %s"
+                       % (human(agg["bytes"]), agg["files"], folder))
+        if len(folders) > len(shown):
+            out.append("  %s… %d more folders (--all to list)%s"
+                       % (C.DIM, len(folders) - len(shown), C.OFF))
+        if gave_up:
+            worst = gave_up[0]["fail"]
+            out.append("  %swhy: %s → %s%s"
+                       % (C.DIM, worst["op"],
+                          FP_ERRORS.get(worst["code"], "FP %d" % worst["code"]),
+                          C.OFF))
+            out.append("  %s%d of them have been GIVEN UP on "
+                       "(no further retries), last tried %s%s"
+                       % (C.RED, len(gave_up),
+                          human_age(max(g["fail"]["last"] for g in gave_up)),
+                          C.OFF))
+    else:
+        out.append("%sNOT ON SERVER   none - everything local has been uploaded%s"
+                   % (C.GRN, C.OFF))
+
+    if args.files and rows:
+        out.append("")
+        out.append("%sstuck files, largest first%s" % (C.BLD, C.OFF))
+        for r in sorted(rows, key=lambda r: -r["size"])[:args.limit_files]:
+            why = ""
+            if r["fail"]:
+                why = "  %s%s%s" % (C.DIM, FP_ERRORS.get(
+                    r["fail"]["code"], "FP %d" % r["fail"]["code"]), C.OFF)
+            out.append("  %10s  %s/%s%s"
+                       % (human(r["size"]), r["folder"], r["name"], why))
+
+    out.append("")
+    if data["pending_deletes"]:
+        out.append("%sPENDING DELETES%s %d queued against the server"
+                   % (C.YEL, C.OFF, len(data["pending_deletes"])))
+    if data["error_counts"]:
+        out.append("%sERRORS%s" % (C.BLD, C.OFF))
+        for code, count in sorted(data["error_counts"].items(),
+                                  key=lambda kv: -kv[1]):
+            out.append("  %5d x  FP %-6d %s"
+                       % (count, code, FP_ERRORS.get(code, "unknown")))
+    if scan:
+        out.append("%sON DISK%s  %d files %s materialized  ·  "
+                   "%d files %s cloud-only %s(fine - the server has them)%s"
+                   % (C.BLD, C.OFF, scan["materialized"],
+                      human(scan["materialized_bytes"]), scan["dataless"],
+                      human(scan["dataless_bytes"]), C.DIM, C.OFF))
+    if rep["unplaced"]:
+        out.append("%s%d flagged items were not in the filesystem snapshot "
+                   "(likely already deleted)%s" % (C.DIM, rep["unplaced"], C.OFF))
+    if rep.get("stranded"):
+        out.append("%s%d of the stuck items resolve OUTSIDE the live sync "
+                   "folder - shown with their full path below%s"
+                   % (C.YEL, rep["stranded"], C.OFF))
+    if archived:
+        out.append("")
+        out.append("%sARCHIVED%s  %d old sync folder(s) left behind by a domain "
+                   "re-registration, not scanned:" % (C.YEL, C.OFF, len(archived)))
+        for path in archived:
+            out.append("  %s" % os.path.basename(path))
+        out.append("  %sno live domain owns these - anything still in them "
+                   "exists nowhere else%s" % (C.DIM, C.OFF))
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------- main --
+def main():
+    ap = argparse.ArgumentParser(
+        description="Show what your macOS cloud sync is actually doing "
+                    "(read-only).")
+    ap.add_argument("--domain", help="File Provider domain UUID "
+                                     "(default: auto-discover)")
+    ap.add_argument("--root", help="sync folder (default: auto-detect)")
+    ap.add_argument("--list-domains", action="store_true",
+                    help="list registered domains and exit")
+    ap.add_argument("--files", action="store_true",
+                    help="list individual stuck files, not just folders")
+    ap.add_argument("--all", action="store_true", help="show every folder")
+    ap.add_argument("--limit", type=int, default=12,
+                    help="folders to show (default 12)")
+    ap.add_argument("--limit-files", type=int, default=40,
+                    help="files to show with --files (default 40)")
+    ap.add_argument("--scan", action="store_true",
+                    help="also tally materialized vs cloud-only files on disk. "
+                         "Off by default: this walks the whole sync folder, "
+                         "which makes the daemon fetch directory metadata and "
+                         "can take MINUTES on a freshly re-registered domain")
+    ap.add_argument("--watch", type=int, metavar="SECS", default=0,
+                    help="refresh every SECS and show a live rate and ETA")
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--no-color", action="store_true")
+    args = ap.parse_args()
+
+    if args.no_color or not sys.stdout.isatty() or args.json:
+        C.disable()
+
+    domains = discover_domains()
+    if args.list_domains:
+        if not domains:
+            print("no File Provider domains found")
+        for uuid, container in domains:
+            print("%s  %s" % (uuid, container))
+        return 0
+
+    by_uuid = dict(domains)
+    domain = args.domain
+    if domain is None and len(domains) == 1:
+        domain = domains[0][0]
+    elif domain is None and len(domains) > 1:
+        print("%d domains found - pick one with --domain:" % len(domains),
+              file=sys.stderr)
+        for uuid, container in domains:
+            print("  %s  %s" % (uuid, container), file=sys.stderr)
+        return 2
+
+    container = by_uuid.get(domain)
+    archived = []
+    if args.root:
+        roots = [args.root]
+    else:
+        roots, archived = nextcloud_roots()
+    if not roots:
+        sys.exit("no live Nextcloud folder found under ~/Library/CloudStorage"
+                 + (" (only archived ones: %s) - pass --root to force one"
+                    % ", ".join(os.path.basename(a) for a in archived)
+                    if archived else ""))
+
+    prev = None
+    while True:
+        data = parse_dump(run_dump(domain))
+        rep = build_report(data, roots, container=container,
+                           want_files=args.files or args.json)
+        scan = scan_root(rep["root"]) if (args.scan and rep["root"]) else None
+
+        rate = None
+        if prev and data["uploaded"] is not None and prev[1] is not None:
+            dt = time.time() - prev[0]
+            delta = data["uploaded"] - prev[1]
+            if dt > 0 and delta > 0:
+                rate = delta / dt
+        prev = (time.time(), data["uploaded"])
+
+        if args.json:
+            print(json.dumps({
+                "root": rep["root"],
+                "uploaded_bytes": data["uploaded"],
+                "upload_total_bytes": data["upload_total"],
+                "not_on_server": {
+                    "files": len(rep["rows"]),
+                    "bytes": sum(r["size"] for r in rep["rows"]),
+                    "gave_up": sum(1 for r in rep["rows"]
+                                   if r["fail"] and r["fail"]["next"] == "never"),
+                    "by_folder": {k: v for k, v in rep["by_folder"].items()},
+                    # Individual files, so a front end can point at one - e.g.
+                    # reveal it in the Finder - without re-deriving anything.
+                    # NB not "files": that key is already the COUNT above, and a
+                    # duplicate would silently replace it.
+                    "file_list": [
+                        {"folder": r["folder"], "name": r["name"],
+                         "bytes": r["size"],
+                         "error": (r["fail"] or {}).get("code"),
+                         "gave_up": bool(r["fail"]
+                                         and r["fail"]["next"] == "never")}
+                        for r in sorted(rep["rows"], key=lambda r: -r["size"])
+                    ],
+                },
+                "pending_deletes": len(data["pending_deletes"]),
+                "errors": {str(k): v for k, v in data["error_counts"].items()},
+                "on_disk": scan,
+                "archived_folders": [os.path.basename(a) for a in archived],
+            }, indent=2, ensure_ascii=False))
+        else:
+            if args.watch:
+                print("\033[2J\033[H", end="")
+            print(render(data, rep, scan, args, rate, archived))
+
+        if not args.watch:
+            return 0
+        time.sleep(args.watch)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
