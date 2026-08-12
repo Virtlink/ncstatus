@@ -11,7 +11,10 @@ sync - and reports what it knows: what is queued, what has failed, what the
 daemon has given up on, and which files exist in only one place.
 
 READ-ONLY. It runs `fileproviderctl dump` and lstat()s the sync folder. It never
-opens a file (opening one would trigger a download) and never writes anything.
+opens a file (opening one would trigger a download) and never writes anything -
+with one opt-in exception: `--state PATH` keeps a small sample history at a path
+you name, which is what turns two readings into a rate, an ETA, and the
+difference between "syncing" and "stuck". Without that flag nothing is written.
 
 Nextcloud only, deliberately. The same technique would work for any macOS File
 Provider client, but other providers' folders are left strictly alone: Google
@@ -214,23 +217,36 @@ def parse_dump(text):
     fp_at = idx.get("fp", len(lines))
 
     data = {"uploaded": None, "upload_total": None, "fraction": None,
+            "up_done": None, "up_total": None,
+            "down_done": None, "down_total": None,
             "items": {}, "no_server": set(), "failed": {},
             "pending_deletes": set(), "error_counts": defaultdict(int),
             "display_name": None}
 
+    # The daemon publishes one NSProgress per direction. Both lines are always
+    # present; the idle one simply carries no "Completed:" figures, which is how
+    # we tell a direction is not running rather than running at zero.
     for line in lines[:recon or 200]:
         if data["display_name"] is None:
             m = re.search(r"\+ display name:\s*(.+)$", line)
             if m:
                 data["display_name"] = m.group(1).strip()
-        if "upload progress" in line:
+        for key, label in (("up", "upload progress"),
+                           ("down", "download progress")):
+            if label not in line:
+                continue
             m = re.search(r"Completed: (\d+) of (\d+)", line)
             if m:
-                data["uploaded"] = int(m.group(1))
-                data["upload_total"] = int(m.group(2))
+                data[key + "_done"] = int(m.group(1))
+                data[key + "_total"] = int(m.group(2))
             m = re.search(r"Fraction completed: ([\d.]+)", line)
-            if m:
+            if m and key == "up":
                 data["fraction"] = float(m.group(1))
+
+    # Kept under the original names: the upload figures are what every existing
+    # caller reads.
+    data["uploaded"] = data["up_done"]
+    data["upload_total"] = data["up_total"]
 
     # Reconciliation: each entry pairs the local side against the server side.
     # "<fp: ... <unknown>>" means the server has no counterpart at all - the
@@ -456,27 +472,220 @@ def build_report(data, roots, container=None, want_files=False):
             "unplaced": unplaced, "stranded": stranded}
 
 
-# ------------------------------------------------------------------- render --
-def render(data, rep, scan, args, rate=None, archived=()):
-    out = []
-    name = data["display_name"] or "cloud sync"
-    up, tot = data["uploaded"], data["upload_total"]
+# ------------------------------------------------------------------ history --
+# One dump is a photograph. It can say what is queued, but not whether the queue
+# is MOVING - and movement is the entire difference between "uploading" and
+# "stuck". A file that is merely not on the server yet looks exactly like one
+# that will never get there; only a second reading tells them apart.
+#
+# The menu bar fires a fresh process every refresh, so that second reading has
+# to survive between runs. Hence a sample file - opt-in via --state, because a
+# tool whose headline promise is "writes nothing" should not have a silent
+# exception to it.
+STATE_VERSION = 1
+HISTORY_KEEP = 3 * 3600     # seconds of samples worth remembering
+HISTORY_MAX = 400           # ...and a hard cap, so the file cannot grow forever
+RATE_WINDOW = 900           # measure the rate over this long a span
 
-    out.append("%s%s%s   %s" % (C.BLD, name, C.OFF,
-                                C.DIM + (rep["root"] or "?") + C.OFF))
-    if tot:
-        frac = (data["fraction"] if data["fraction"] is not None
-                else (up / tot if tot else 0))
-        eta = ""
+# Why ten minutes and not one refresh: sampling a real 37 GB upload every 60s
+# for 42 minutes, two of the 41 ticks showed EXACTLY no movement while the
+# transfer was perfectly healthy. Per-tick deltas swung from 6 MB to 198 MB.
+# Calling "stalled" on a single quiet tick would cry wolf several times an hour.
+STALL_AFTER = 600
+
+
+def load_history(path):
+    """Past samples, oldest first. Any problem reading = no history, not death."""
+    try:
+        with open(os.path.expanduser(path), "r") as fh:
+            blob = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(blob, dict) or blob.get("version") != STATE_VERSION:
+        return []
+    samples = blob.get("samples")
+    return samples if isinstance(samples, list) else []
+
+
+def save_history(path, samples):
+    """Write samples back, atomically. Never raises: the menu bar must not die
+    because a cache directory is read-only."""
+    path = os.path.expanduser(path)
+    samples = samples[-HISTORY_MAX:]
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"version": STATE_VERSION, "samples": samples}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def take_sample(data, rep, now=None):
+    """The handful of numbers whose CHANGE over time is the signal."""
+    rows = rep["rows"]
+    return {
+        "t": now if now is not None else time.time(),
+        "backlog_files": len(rows),
+        "backlog_bytes": sum(r["size"] for r in rows),
+        "up_done": data["up_done"], "up_total": data["up_total"],
+        "down_done": data["down_done"], "down_total": data["down_total"],
+    }
+
+
+def _moved(sum_of):
+    """Fold a sample's transferred bytes across both directions."""
+    return (sum_of.get("up_done") or 0) + (sum_of.get("down_done") or 0)
+
+
+def _since_reset(samples):
+    """Samples after the last progress reset.
+
+    The daemon replaces its NSProgress when it starts a fresh transfer session,
+    and `Completed` drops back toward zero. Measuring a rate across that seam
+    yields a negative number and a nonsense ETA, so the seam is cut instead.
+    """
+    start = 0
+    for i in range(1, len(samples)):
+        if _moved(samples[i]) < _moved(samples[i - 1]):
+            start = i
+        elif samples[i].get("up_total") != samples[i - 1].get("up_total"):
+            start = i
+    return samples[start:]
+
+
+def analyse(data, rep, samples, now=None):
+    """What the sync is doing, as one verdict plus the numbers behind it.
+
+    Three states, because the two the tool had were not enough to tell the truth
+    with: a queue that is being worked through is not the same event as a queue
+    nothing is happening to, and calling both "attention" made the alert
+    meaningless during any large upload.
+    """
+    now = now if now is not None else time.time()
+    rows = rep["rows"]
+    gave_up = sum(1 for r in rows
+                  if r["fail"] and r["fail"]["next"] == "never")
+    failing = sum(1 for r in rows if r["fail"])
+
+    up_done, up_total = data["up_done"], data["up_total"]
+    down_done, down_total = data["down_done"], data["down_total"]
+    up_live = bool(up_total) and up_done is not None and up_done < up_total
+    down_live = bool(down_total) and down_done is not None and down_done < down_total
+    direction = ("both" if up_live and down_live else
+                 "up" if up_live else "down" if down_live else None)
+
+    done = (up_done or 0) + (down_done or 0)
+    total = (up_total or 0) + (down_total or 0)
+    percent = (100.0 * done / total) if total else None
+    remaining = (total - done) if total else (
+        sum(r["size"] for r in rows) or None)
+
+    now_sample = take_sample(data, rep, now)
+    series = _since_reset(list(samples) + [now_sample])
+
+    # Rate over a long window on purpose. Off a single 60s tick the same healthy
+    # upload measured anywhere between 0.1 and 3.3 MB/s; the ETA would have
+    # flapped between 40 minutes and 40 hours.
+    rate = None
+    window = [s for s in series if s["t"] >= now - RATE_WINDOW]
+    if len(window) >= 2:
+        span = window[-1]["t"] - window[0]["t"]
+        if span > 0:
+            gained = _moved(window[-1]) - _moved(window[0])
+            if gained > 0:
+                rate = gained / span
+            else:
+                # No transfer counter to lean on - fall back to the backlog
+                # burning down, which is the other honest measure of progress.
+                burned = window[0]["backlog_bytes"] - window[-1]["backlog_bytes"]
+                if burned > 0:
+                    rate = burned / span
+
+    # Movement, and how long since we last saw any. Any of these counts: bytes
+    # transferred, files leaving the backlog, or bytes leaving it.
+    moving, still_for = None, None
+    older = [s for s in series[:-1] if s["t"] <= now - STALL_AFTER]
+    if older:
+        ref = older[-1]
+        moving = (_moved(now_sample) > _moved(ref)
+                  or now_sample["backlog_bytes"] < ref["backlog_bytes"]
+                  or now_sample["backlog_files"] < ref["backlog_files"]
+                  or now_sample["up_total"] != ref["up_total"])
+        if not moving:
+            # Walk back to the newest sample that still differs from now.
+            still_for = now - series[0]["t"]
+            for s in reversed(series[:-1]):
+                if (_moved(s) != _moved(now_sample)
+                        or s["backlog_bytes"] != now_sample["backlog_bytes"]):
+                    still_for = now - s["t"]
+                    break
+
+    busy = bool(rows) or up_live or down_live
+    if gave_up:
+        state = "error"
+    elif not busy:
+        state = "ok"
+    elif moving is False:
+        state = "stalled"
+    else:
+        # Includes "not enough history yet": a tool that has just started
+        # watching has no grounds to call anything stuck.
+        state = "syncing"
+
+    eta = (remaining / rate) if (rate and remaining) else None
+    return {"state": state, "direction": direction, "percent": percent,
+            "eta_seconds": eta, "rate_bytes_per_s": rate,
+            "moving": moving, "still_for_seconds": still_for,
+            "remaining_bytes": remaining, "done_bytes": done or None,
+            "total_bytes": total or None, "gave_up": gave_up,
+            "failing": failing, "sample": now_sample}
+
+
+# ------------------------------------------------------------------- render --
+STATE_BADGE = {
+    "ok":      ("GRN", "UP TO DATE"),
+    "syncing": ("YEL", "SYNCING"),
+    "stalled": ("RED", "STALLED"),
+    "error":   ("RED", "STUCK"),
+}
+ARROW = {"up": "↑", "down": "↓", "both": "↕"}
+
+
+def render(data, rep, scan, args, prog=None, archived=()):
+    out = []
+    prog = prog or {}
+    name = data["display_name"] or "cloud sync"
+    state = prog.get("state", "ok")
+    colour, label = STATE_BADGE.get(state, STATE_BADGE["ok"])
+    colour = getattr(C, colour)
+
+    out.append("%s%s%s  %s%s%s   %s"
+               % (C.BLD, name, C.OFF, colour + C.BLD, label, C.OFF,
+                  C.DIM + (rep["root"] or "?") + C.OFF))
+
+    done, total = prog.get("done_bytes"), prog.get("total_bytes")
+    pct, rate, eta = (prog.get("percent"), prog.get("rate_bytes_per_s"),
+                      prog.get("eta_seconds"))
+    if total:
+        frac = (pct or 0) / 100.0
+        tail = ""
         if rate:
-            eta = "   ~%s left" % human_time((tot - up) / rate)
-        elif args.watch:
-            eta = "   %smeasuring…%s" % (C.DIM, C.OFF)
-        out.append("%s %s %s / %s%s"
+            tail = "   %s/s   ~%s left" % (human(rate), human_time(eta))
+        elif prog.get("moving") is None:
+            # Not "0 B/s": with one reading there is nothing to compare against.
+            tail = "   %smeasuring…%s" % (C.DIM, C.OFF)
+        out.append("%s %s %s %s / %s%s"
                    % (bar(frac), ("%5.1f%%" % (frac * 100)),
-                      human(up), human(tot), eta))
+                      ARROW.get(prog.get("direction"), " "),
+                      human(done or 0), human(total), tail))
     else:
         out.append("%sno transfer in progress%s" % (C.DIM, C.OFF))
+    if state == "stalled":
+        out.append("%snothing has moved for %s - the queue is not being worked "
+                   "through%s" % (C.RED, human_time(prog.get("still_for_seconds")),
+                                  C.OFF))
     out.append("")
 
     rows = rep["rows"]
@@ -484,9 +693,18 @@ def render(data, rep, scan, args, rate=None, archived=()):
     gave_up = [r for r in rows if r["fail"] and r["fail"]["next"] == "never"]
 
     if rows:
-        flag = "%s NOT ON SERVER %s" % (C.RED + C.BLD, C.OFF)
-        out.append("%s  %d files   %s   %sthese exist ONLY on this Mac%s"
-                   % (flag, len(rows), human(n_bytes), C.YEL, C.OFF))
+        # Same set of files, two very different meanings. While the queue is
+        # being worked through, "exists only on this Mac" is just what a file
+        # waiting its turn looks like, and shouting about it buries the case
+        # where it is actually true.
+        if state == "syncing":
+            flag = "%s QUEUED %s" % (C.YEL + C.BLD, C.OFF)
+            note = "%swaiting to upload - the queue is moving%s" % (C.DIM, C.OFF)
+        else:
+            flag = "%s NOT ON SERVER %s" % (C.RED + C.BLD, C.OFF)
+            note = "%sthese exist ONLY on this Mac%s" % (C.YEL, C.OFF)
+        out.append("%s  %d files   %s   %s"
+                   % (flag, len(rows), human(n_bytes), note))
         folders = sorted(rep["by_folder"].items(),
                          key=lambda kv: -kv[1]["bytes"])
         shown = folders if args.all else folders[:args.limit]
@@ -580,6 +798,10 @@ def main():
                          "can take MINUTES on a freshly re-registered domain")
     ap.add_argument("--watch", type=int, metavar="SECS", default=0,
                     help="refresh every SECS and show a live rate and ETA")
+    ap.add_argument("--state", metavar="PATH",
+                    help="remember readings in PATH so a single run can tell "
+                         "a moving queue from a stalled one, and estimate a "
+                         "rate and ETA. This is the ONLY thing that writes")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--no-color", action="store_true")
     args = ap.parse_args()
@@ -618,26 +840,33 @@ def main():
                     % ", ".join(os.path.basename(a) for a in archived)
                     if archived else ""))
 
-    prev = None
+    # --watch keeps its samples in memory, so a live run needs no state file;
+    # --state is what carries them between the one-shot runs the menu bar makes.
+    samples = load_history(args.state) if args.state else []
     while True:
         data = parse_dump(run_dump(domain))
         rep = build_report(data, roots, container=container,
                            want_files=args.files or args.json)
         scan = scan_root(rep["root"]) if (args.scan and rep["root"]) else None
 
-        rate = None
-        if prev and data["uploaded"] is not None and prev[1] is not None:
-            dt = time.time() - prev[0]
-            delta = data["uploaded"] - prev[1]
-            if dt > 0 and delta > 0:
-                rate = delta / dt
-        prev = (time.time(), data["uploaded"])
+        now = time.time()
+        prog = analyse(data, rep, samples, now)
+        samples = [s for s in samples if s["t"] >= now - HISTORY_KEEP]
+        samples.append(prog["sample"])
+        if args.state:
+            save_history(args.state, samples)
 
         if args.json:
             print(json.dumps({
                 "root": rep["root"],
                 "uploaded_bytes": data["uploaded"],
                 "upload_total_bytes": data["upload_total"],
+                "downloaded_bytes": data["down_done"],
+                "download_total_bytes": data["down_total"],
+                # The verdict, decided here rather than in the front end: a
+                # renderer that has to work out what "stuck" means will get it
+                # subtly different from the one next to it.
+                "progress": {k: v for k, v in prog.items() if k != "sample"},
                 "not_on_server": {
                     "files": len(rep["rows"]),
                     "bytes": sum(r["size"] for r in rep["rows"]),
@@ -665,7 +894,7 @@ def main():
         else:
             if args.watch:
                 print("\033[2J\033[H", end="")
-            print(render(data, rep, scan, args, rate, archived))
+            print(render(data, rep, scan, args, prog, archived))
 
         if not args.watch:
             return 0

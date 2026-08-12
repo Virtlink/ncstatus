@@ -29,6 +29,11 @@ CONTENT_H = 16         # how much of that height the artwork fills
 # invisible on the default light bar - the exact trap the white badge fell into.
 WHITE = (255, 255, 255, 255)
 RED = (255, 45, 32, 255)       # attention - stays a real colour, not a template
+# Working, not broken. Amber has to carry that on its own, so like RED it ships
+# as a real colour: a template image would be flattened to the system tint and
+# the distinction between "syncing" and "stuck" - the entire point of having a
+# third icon - would vanish into a monochrome mark.
+AMBER = (255, 149, 0, 255)
 
 # Mark geometry, in units of the logo's own proportions. DRAW_SCALE is chosen so
 # the artwork comes out comfortably LARGER than the final size: the last step
@@ -102,6 +107,6 @@ def save(img, name):
 
 
 if __name__ == "__main__":
-    for colour, name in ((WHITE, "ok"), (RED, "alert")):
+    for colour, name in ((WHITE, "ok"), (AMBER, "sync"), (RED, "alert")):
         save(mark(colour), name)
         print("wrote %s.png" % name)

@@ -85,6 +85,7 @@ ln -s "$PWD/ncstatus" /usr/local/bin/ncstatus   # optional
 | `--limit N` | Number of folders to show (default 12) |
 | `--limit-files N` | Number of files to show with `--files` (default 40) |
 | `--watch SECS` | Refresh every SECS; adds a live transfer rate and ETA |
+| `--state PATH` | Remember readings in PATH: rate, ETA, and moving vs stalled |
 | `--json` | Machine-readable output |
 | `--scan` | Also tally materialized vs cloud-only on disk — **slow**, see below |
 | `--domain UUID` | Pick a domain explicitly (needed if you have more than one) |
@@ -92,12 +93,30 @@ ln -s "$PWD/ncstatus" /usr/local/bin/ncstatus   # optional
 | `--list-domains` | List registered Nextcloud File Provider domains |
 | `--no-color` | Disable ANSI colour (also automatic when piped) |
 
-### On `--watch` and ETA
+### On `--watch`, `--state`, and the ETA
 
-An ETA needs a **rate**, and a rate needs two samples. `ncstatus` keeps no state
-between runs — deliberately, so it can promise it writes nothing — so a single
-run can only show a percentage. Under `--watch` it samples over time and shows
-both a rate and an ETA.
+An ETA needs a **rate**, and a rate needs two samples. A single reading is a
+photograph: it can say what is queued, never whether the queue is moving.
+
+`--watch` samples in memory while it runs. `--state PATH` carries samples
+*between* runs, which is what lets a one-shot invocation — a menu-bar refresh, a
+cron job — report a rate, an ETA, and the difference between a queue that is
+draining and one that nothing is happening to. It is the only thing in the tool
+that writes, and only to the path you name.
+
+Two numbers in there are deliberate, and both came from measuring a real 37 GB
+upload every 60 seconds for 42 minutes:
+
+- **The rate is averaged over 15 minutes**, not over the last tick. Per-tick
+  deltas on that healthy transfer ranged from 6 MB to 198 MB — an ETA taken from
+  a single pair of readings flapped between 40 minutes and 40 hours.
+- **"Stalled" means ten minutes without movement.** Two of those 41 ticks showed
+  *exactly* zero movement while nothing whatsoever was wrong. A tool that cried
+  stalled on one quiet minute would do so several times an hour, and you would
+  quite correctly stop believing it.
+
+Movement counts if *any* of these changed: bytes transferred, the number of files
+in the backlog, or the bytes in it.
 
 ### On `--scan` being slow
 
@@ -110,22 +129,54 @@ re-registered domain this took **over six minutes** in testing. Everything else
 
 ## Reading the output
 
+### The headline
+
+```
+Nextcloud  SYNCING   /Users/you/Library/CloudStorage/Nextcloud-…
+```
+
+One of four words, and they are not interchangeable:
+
+| Word | Meaning |
+|---|---|
+| `UP TO DATE` | Nothing queued, nothing transferring. |
+| `SYNCING` | There is a backlog and it is being worked through. |
+| `STALLED` | There is a backlog and nothing has moved for ten minutes. |
+| `STUCK` | The OS has given up on something (`next: never`). |
+
+`SYNCING` is also what you get before there is enough history to judge: a tool
+that has just started watching has no grounds to call anything stuck.
+
 ### The progress bar
 
 ```
-████████████░░░░░░░░░░░░  61.2% 2.68 GB / 4.38 GB
+████████████░░░░░░░░░░░░  61.2% ↑ 2.68 GB / 4.38 GB   1.1 MB/s   ~26m12s left
 ```
 
-This is the daemon's byte progress through its **current transfer batch** — not
-"your Nextcloud is 61% synced". The denominator is whatever is being moved right
-now, so it moves as work is queued and drained. It answers "how far through what
-it is doing", nothing more.
+The daemon's byte progress through the transfer session it is currently running,
+with `↑` upload, `↓` download, `↕` both. Within a session the counter is
+cumulative and the denominator is the whole job; when the daemon starts a fresh
+session it publishes a new progress object and the counter restarts, which
+`ncstatus` detects and refuses to measure a rate across (it would produce a
+negative rate and a nonsense ETA).
 
-### NOT ON SERVER
+The rate and ETA appear only once there is history to compute them from — under
+`--watch`, or with `--state`. Until then the line says `measuring…` rather than
+showing a zero.
 
-The important section. These files exist **only on this Mac** — the server has no
-copy. If they matter, copy them somewhere outside the sync folder before doing
-anything else, especially before any repair that rebuilds the domain.
+### QUEUED / NOT ON SERVER
+
+The same set of files under two headings, because the same fact means two very
+different things.
+
+**`QUEUED`** (amber, shown while the state is `SYNCING`) — not on the server
+*yet*. This is simply what a file waiting its turn looks like, and during a large
+first upload it can be thousands of files for days. Nothing to do.
+
+**`NOT ON SERVER`** (red, shown when the state is anything else) — these exist
+**only on this Mac** and nothing is currently working to change that. If they
+matter, copy them somewhere outside the sync folder before doing anything else,
+especially before any repair that rebuilds the domain.
 
 Grouped by folder and sorted by size. `--files` lists them individually.
 
@@ -178,23 +229,38 @@ Optional. Requires [SwiftBar](https://github.com/swiftbar/SwiftBar).
 Put a wrapper in your SwiftBar plugin folder (the number is the refresh interval):
 
 ```sh
-cat > "$PLUGIN_DIR/ncstatus.60s.sh" <<'EOF'
+cat > "$PLUGIN_DIR/ncstatus.30s.sh" <<'EOF'
 #!/bin/bash
 exec "/path/to/ncstatus/swiftbar-plugin.py"
 EOF
-chmod +x "$PLUGIN_DIR/ncstatus.60s.sh"
+chmod +x "$PLUGIN_DIR/ncstatus.30s.sh"
 ```
 
 Then refresh SwiftBar (`open -g "swiftbar://refreshallplugins"`; a newly *added*
 plugin may need SwiftBar restarted).
 
-**60 seconds is the suggested interval.** Each refresh costs a couple of seconds
-of `fileproviderctl`, so a 5-second plugin would be wasteful.
+### Why 30 seconds, and why the plugin ignores it half the time
+
+A reading costs one full `fileproviderctl dump`: **about four seconds** — and it
+is four seconds of work by the very daemon that is doing your transfer. The
+obvious optimisation does not exist: the progress figures sit at line 93 of a
+35,000-line dump, but stopping the dump there saves nothing, because the cost is
+the daemon composing it rather than us reading it (measured: 3.6 s versus 4.0 s).
+
+So the only lever is how often to ask, and the plugin makes that decision itself:
+
+- **Bytes moving** → do the real work on every 30-second tick. There is something
+  new to show: at a typical rate the percentage and ETA visibly change.
+- **Nothing moving** → replay the previous render and go back to sleep, so the
+  effective rate is 60 seconds, exactly what it was before.
+
+The render is cached in `~/Library/Caches/ncstatus/`, alongside the sample
+history the plugin passes to `--state`.
 
 What you get:
 
-- The Nextcloud mark in the bar, **red when files are stranded**, plus the
-  transfer percentage while something is uploading
+- The Nextcloud mark in the bar: **white** up to date, **amber with a live
+  percentage and ETA** while syncing, **red** when stalled or given up on
 - Stranded files grouped by folder — **click a folder to open it in the Finder**,
   or a file in the submenu to reveal it
 - Pending deletes, error codes and archived folders
@@ -205,11 +271,18 @@ your menu bar.
 
 ### Icons
 
-`icons/ok.png` and `icons/alert.png`, generated by `make_icons.py` (needs Pillow):
+`icons/ok.png`, `icons/sync.png` and `icons/alert.png`, generated by
+`make_icons.py` (needs Pillow):
 
 ```sh
 /usr/bin/python3 make_icons.py
 ```
+
+One shape, three colours — colour *is* the state. `ok` ships white and is used as
+a macOS **template** image, so the system paints it white on a dark menu bar and
+black on a light one. `sync` (amber) and `alert` (red) are normal images: as
+templates they would be flattened to the system tint, and the difference between
+"working" and "in trouble" would disappear.
 
 Two knobs at the top of that file: `CONTENT_H` (how much of the bar height the
 mark fills) and `STROKE` (ring weight).
@@ -223,8 +296,24 @@ mark fills) and `STROKE` (ring weight).
 ```jsonc
 {
   "root": "/Users/you/Library/CloudStorage/Nextcloud-…",
-  "uploaded_bytes": 2884988507,          // current transfer batch
+  "uploaded_bytes": 2884988507,          // current transfer session
   "upload_total_bytes": 3536903790,
+  "downloaded_bytes": null,              // null when nothing is downloading
+  "download_total_bytes": null,
+  "progress": {                          // the verdict, decided in the CLI
+    "state": "syncing",                  // ok | syncing | stalled | error
+    "direction": "up",                   // up | down | both | null
+    "percent": 61.2,
+    "eta_seconds": 1572.0,               // null until a rate exists
+    "rate_bytes_per_s": 1153433.6,       // averaged over 15 minutes
+    "moving": true,                      // null = not enough history to judge
+    "still_for_seconds": null,           // set when moving is false
+    "remaining_bytes": 651915283,
+    "done_bytes": 2884988507,
+    "total_bytes": 3536903790,
+    "gave_up": 0,                        // retries exhausted
+    "failing": 0                         // errored, still being retried
+  },
   "not_on_server": {
     "files": 3,                          // COUNT
     "bytes": 1524000000,
@@ -313,5 +402,8 @@ since the last run; the state is live. Re-run it.
 - **macOS only** — it depends on `fileproviderctl` and `/.vol`.
 - **Nextcloud only**, by design. Other providers' folders are left strictly
   alone; walking a Google Drive or OneDrive tree is slow and can pull data down.
-- **ETA requires `--watch`.**
+- **ETA and "stalled" require history** — `--watch`, or `--state PATH`. A single
+  cold reading can only report a percentage; it has nothing to compare against.
+- **"Stalled" takes ten minutes to declare**, by design. A sync that dies the
+  instant you look at it will show as `SYNCING` for one more grace period.
 - **It reports; it does not fix.** Nothing here changes your sync.

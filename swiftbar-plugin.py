@@ -7,15 +7,21 @@
 <xbar.dependencies>python3</xbar.dependencies>
 
 Renders `ncstatus --json`. All the logic lives in the CLI; this only formats.
-The menu bar is glanceable state, so it answers one question at a time: is
-anything stranded on this Mac? That outranks progress, because a file with no
-server copy is the only condition here that can actually lose data.
+The menu bar is glanceable state, so it answers one question at a time - but
+"anything stranded?" turned out to be the wrong question to ask ALONE. A file
+queued behind a 37 GB upload is also "not on the server", and answering yes to
+that painted the bar red for days on end, which taught the eye to ignore it.
+
+So the question is now "is this sync healthy, busy, or in trouble?", in three
+states: up to date, working (with how far along and how much longer), and needs
+attention. Red means red again.
 """
 import base64
 import json
 import os
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NCSTATUS = os.path.join(HERE, "ncstatus")
@@ -25,6 +31,22 @@ GB = 1024 ** 3
 MB = 1024 ** 2
 TOP_FOLDERS = 6
 FILES_PER_FOLDER = 12
+
+# Sample history and last-rendered menu, kept out of the repo and out of the
+# sync folder. ncstatus writes the first only because we pass --state.
+CACHE_DIR = os.path.expanduser("~/Library/Caches/ncstatus")
+STATE_FILE = os.path.join(CACHE_DIR, "samples.json")
+MENU_CACHE = os.path.join(CACHE_DIR, "menu.json")
+
+# Every reading costs a full `fileproviderctl dump`: ~4 seconds of work by the
+# very daemon that is doing the transfer. Early-exiting the dump saves nothing
+# (the cost is the daemon composing it, not us reading it), so the only lever is
+# how often we ask. The plugin file is named .30s.sh and throttles itself from
+# there: refresh at that rate while bytes are actually moving, and drop to every
+# other tick when nothing is - which is the cadence it had before, for the case
+# where there is nothing new to say.
+FAST_EVERY = 25
+SLOW_EVERY = 55
 
 # SwiftBar accepts "light,dark" colour pairs, and a dropdown is drawn over a
 # very different background in each theme - one fixed colour is always wrong in
@@ -75,13 +97,55 @@ def icon(name):
         return None
 
 
+LINES = []
+
+
 def emit(text="", depth=0, **params):
+    """Queue one menu row. Buffered rather than printed, because the whole menu
+    gets cached verbatim and replayed on the ticks we choose not to work."""
     prefix = "--" * depth
     if params:
         parts = " ".join("%s=%s" % (k, v) for k, v in params.items())
-        print("%s%s | %s" % (prefix, clean(text), parts))
+        LINES.append("%s%s | %s" % (prefix, clean(text), parts))
     else:
-        print("%s%s" % (prefix, clean(text)))
+        LINES.append("%s%s" % (prefix, clean(text)))
+
+
+def flush():
+    sys.stdout.write("\n".join(LINES) + "\n")
+
+
+def short_time(seconds):
+    """Compact ETA for the bar itself - '6h18m', '42m', '30s'."""
+    if not seconds or seconds != seconds or seconds < 0:
+        return None
+    seconds = int(seconds)
+    if seconds < 90:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    return "%dh%02dm" % (seconds // 3600, (seconds % 3600) // 60)
+
+
+def load_cache():
+    try:
+        with open(MENU_CACHE, "r") as fh:
+            blob = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return blob if isinstance(blob, dict) and blob.get("out") else None
+
+
+def save_cache(fast):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = MENU_CACHE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"t": time.time(), "fast": fast,
+                       "out": "\n".join(LINES)}, fh)
+        os.replace(tmp, MENU_CACHE)
+    except OSError:
+        pass          # a menu bar that cannot cache still has to render
 
 
 def open_folder(path):
@@ -96,19 +160,31 @@ def reveal_file(path):
 
 
 def fail(headline, detail):
+    """Report a problem with the TOOL - never cached, so a transient hiccup
+    cannot stick around pretending to be the sync's state."""
     emit(headline, color=RED)
     emit("---")
     emit(detail, font="Menlo", size=12)
     emit("Refresh now", refresh="true")
+    flush()
     sys.exit(0)
 
 
 def main():
+    # Cheap path first: if the last render is still fresh for the cadence it was
+    # taken at, replay it and do not wake the daemon at all.
+    cached = load_cache()
+    if cached:
+        age = time.time() - cached.get("t", 0)
+        if age < (FAST_EVERY if cached.get("fast") else SLOW_EVERY):
+            sys.stdout.write(cached["out"] + "\n")
+            return
+
     if not os.access(NCSTATUS, os.X_OK):
         fail("⚠︎ ncstatus", "not found or not executable at %s" % NCSTATUS)
     try:
-        proc = subprocess.run([NCSTATUS, "--json"], capture_output=True,
-                              text=True, timeout=45)
+        proc = subprocess.run([NCSTATUS, "--json", "--state", STATE_FILE],
+                              capture_output=True, text=True, timeout=45)
     except subprocess.TimeoutExpired:
         # Never let a wedged daemon wedge the menu bar too.
         fail("⚠︎ ncstatus",
@@ -127,7 +203,6 @@ def main():
     files = stuck.get("file_list") or []
     if not isinstance(files, list):
         files = []
-    up, tot = d.get("uploaded_bytes"), d.get("upload_total_bytes")
     archived = d.get("archived_folders") or []
     pending = d.get("pending_deletes", 0)
 
@@ -136,24 +211,36 @@ def main():
             return None
         return rel if os.path.isabs(rel) else os.path.join(root, rel)
 
+    prog = d.get("progress") or {}
+    state = prog.get("state", "ok")
+    pct, direction = prog.get("percent"), prog.get("direction")
+    eta = short_time(prog.get("eta_seconds"))
+    rate = prog.get("rate_bytes_per_s")
+    left = prog.get("remaining_bytes")
+    still = short_time(prog.get("still_for_seconds"))
+    fast = bool(direction)          # bytes in flight = worth watching closely
+
     # ---- menu bar -----------------------------------------------------------
-    # Icon only when something is wrong - no count. The number was noise: one
-    # stranded file and twenty are the same call to action, and the detail is
-    # one click away.
-    alert, ok = icon("alert"), icon("ok")
-    if n_stuck:
-        if alert:
-            emit("", image=alert)
-        else:
-            emit("⚠︎", color=RED)
-    elif tot and up is not None and up < tot:
-        # Percentage stays only while a transfer is running: it is live
-        # information, not a problem count, and it is the thing Nextcloud 34
-        # stopped showing.
-        # No leading space: SwiftBar already inserts its own gap between the
-        # image and the title, and anything extra reads as a floating number.
-        pct = "%d%%" % round(100.0 * up / tot)
-        emit(pct, templateImage=ok) if ok else emit("☁︎ " + pct)
+    # Colour is the state; text is only there when it is live information.
+    # Notably the backlog count is NOT in the bar: it was 5050 for days during
+    # one ordinary music upload, and a number that never changes is furniture.
+    # A percentage that climbs and a time that falls are worth a glance.
+    # No leading space in the text: SwiftBar already inserts its own gap after
+    # the image, and anything extra reads as a floating number.
+    alert, working, ok = icon("alert"), icon("sync"), icon("ok")
+    if state == "error":
+        text = "%d stuck" % gave_up if gave_up else ""
+        emit(text, image=alert) if alert else emit("⚠︎ " + text, color=RED)
+    elif state == "stalled":
+        emit("stalled", image=alert) if alert else emit("⚠︎ stalled", color=RED)
+    elif state == "syncing":
+        bits = []
+        if pct is not None:
+            bits.append("%d%%" % round(pct))
+        if eta:
+            bits.append(eta)
+        text = " · ".join(bits) or "syncing"
+        emit(text, image=working) if working else emit("↑ " + text, color=AMBER)
     else:
         emit("", templateImage=ok) if ok else emit("☁︎")
 
@@ -164,19 +251,48 @@ def main():
     else:
         emit("no live sync folder", size=13, color=AMBER)
 
-    if tot and up is not None and up < tot:
-        emit("Uploading   %s of %s" % (human(up), human(tot)), size=13)
-    elif tot:
-        emit("Up to date   %s" % human(tot), size=13, color=GREEN)
+    verb = {"up": "Uploading", "down": "Downloading",
+            "both": "Transferring"}.get(direction, "Syncing")
+    if state == "syncing":
+        emit("%s   %s of %s" % (verb, human(prog.get("done_bytes")),
+                                human(prog.get("total_bytes"))),
+             size=13, color=AMBER)
+        detail = []
+        if pct is not None:
+            detail.append("%.1f%% done" % pct)
+        if left:
+            detail.append("%s left" % human(left))
+        if eta:
+            detail.append("~%s at %s/s" % (eta, human(rate)))
+        elif not rate:
+            # One reading cannot make a rate. Say so rather than show a zero.
+            detail.append("measuring rate…")
+        emit("   ".join(detail), size=12, color=MUTED)
+    elif state == "stalled":
+        emit("Stalled", size=13, color=RED)
+        emit("nothing has moved for %s" % (still or "a while"),
+             size=12, color=MUTED)
+    elif state == "error":
+        emit("Sync needs attention", size=13, color=RED)
     else:
-        emit("Nothing transferring", size=13, color=GREEN)
+        emit("Up to date", size=13, color=GREEN)
 
     emit("---")
     if n_stuck:
-        emit("%d file%s not on server   %s"
-             % (n_stuck, "" if n_stuck == 1 else "s", human(stuck.get("bytes"))),
-             size=14, color=RED)
-        emit("these exist only on this Mac", size=12, color=MUTED)
+        # The same files, described by what is actually happening to them. While
+        # the queue is draining they are a backlog, not a loss risk.
+        if state == "syncing":
+            emit("%d file%s queued   %s"
+                 % (n_stuck, "" if n_stuck == 1 else "s",
+                    human(stuck.get("bytes"))), size=14, color=AMBER)
+            emit("not on the server yet — %s"
+                 % ("being uploaded now" if direction in ("up", "both")
+                    else "waiting in the queue"), size=12, color=MUTED)
+        else:
+            emit("%d file%s not on server   %s"
+                 % (n_stuck, "" if n_stuck == 1 else "s",
+                    human(stuck.get("bytes"))), size=14, color=RED)
+            emit("these exist only on this Mac", size=12, color=MUTED)
         if gave_up:
             emit("%d given up on — no more retries" % gave_up, size=12, color=RED)
 
@@ -228,6 +344,9 @@ def main():
     emit("Open full report…", bash=quote(NCSTATUS), param1="--files",
          terminal="true")
     emit("Refresh now", refresh="true")
+
+    save_cache(fast)
+    flush()
 
 
 if __name__ == "__main__":
