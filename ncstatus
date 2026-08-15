@@ -68,6 +68,23 @@ FP_ERRORS = {
     -2011: "domain disabled",
 }
 
+# Excluded is a RULE being applied, not a failure. The client is declining to
+# sync these on purpose, so they belong nowhere near the stuck accounting:
+#
+#  - red/amber must mean something needs a human, and nothing here does;
+#  - more importantly, an excluded file NEVER leaves the queue, so counting it
+#    as backlog means the queue can never empty and the tool can never reach
+#    `ok`. Fifteen 2009-vintage .directory files would have pinned a perfectly
+#    healthy sync off "up to date" permanently.
+#
+# They are still worth REPORTING - a file that will never sync exists only on
+# this Mac, which is a fact about your data - just calmly, in their own section.
+SKIPPED_CODES = {-2010}
+
+
+def is_skipped(row):
+    return bool(row["fail"]) and row["fail"]["code"] in SKIPPED_CODES
+
 
 # --------------------------------------------------------------- formatting --
 class C:
@@ -86,7 +103,11 @@ def human(nbytes):
         return "%.2f GB" % (nbytes / GB)
     if nbytes >= MB:
         return "%.1f MB" % (nbytes / MB)
-    return "%.0f KB" % (nbytes / 1024.0)
+    if nbytes >= 1024:
+        return "%.0f KB" % (nbytes / 1024.0)
+    # Below a kilobyte, "0 KB" reads as an empty file and invites the wrong
+    # conclusion. A 94-byte file that will not sync is a real file.
+    return "%d B" % nbytes
 
 
 def human_time(seconds):
@@ -110,8 +131,31 @@ def human_age(epoch):
 
 
 def bar(fraction, width=24):
-    filled = int(round(max(0.0, min(1.0, fraction)) * width))
+    # Floor, not round: at 99.7% the rounded bar fills completely, and a full
+    # bar beside a number that is not 100 is the same lie the number itself was
+    # just fixed for. The last block goes dark only when the job is done.
+    fraction = max(0.0, min(1.0, fraction))
+    filled = width if fraction >= 1.0 else int(fraction * width)
     return "█" * filled + "░" * (width - filled)
+
+
+def show_percent(pct, finished, places=1):
+    """A percentage that never rounds UP, and never reaches 100 while there is
+    still work left.
+
+    Both halves of that are one rule. "100.0%" printed next to a running ETA
+    reads as a bug in the tool: the sync is plainly not finished, so the number
+    is plainly wrong. Truncating instead of rounding covers the common case; the
+    clamp covers the rest, because across tens of thousands of files the last
+    fraction of a percent can still be the better part of an hour.
+    """
+    if pct is None:
+        return None
+    scale = 10.0 ** places
+    shown = int(pct * scale) / scale          # floor - 99.97 is not 100
+    if not finished and shown >= 100.0:
+        shown = 100.0 - 1.0 / scale           # 99.9, or 99 at zero places
+    return shown
 
 
 # ------------------------------------------------------------- domain lookup --
@@ -189,6 +233,7 @@ def run_dump(domain=None, timeout=180):
 ITEM_RE = re.compile(
     r'^(?P<ind>\s*)<s:docID\((?P<doc>\d+)\)\s+p:fileID\((?P<par>\d+)\)\s+'
     r'n:"(?P<name>.*?)"\s+(?P<rest>.*)$')
+CONTENT_REF_RE = re.compile(r"m:[rwx-]+%<")
 FAIL_RE = re.compile(
     r"i:(?:docID|fileID)\((?P<id>\d+)\)\s+(?P<op>[a-z-]+):\s*\U0001F6D1"
     r".*?last:'(?P<last>\d+)"
@@ -284,6 +329,11 @@ def parse_dump(text):
             "parent": int(m.group("par")), "name": m.group("name"),
             "size": int(size.group(1)) if size else 0,
             "dataless": " dls" in " " + rest,
+            # A healthy item carries a content reference after its mode -
+            # `m:rw-%<70939778:high:createdLocally>`. A hollow one has a bare
+            # `m:rwx`. Used only to NARROW the search for files with no data
+            # behind them (344 of 8999 items here); the verdict is st_blocks.
+            "has_content": bool(CONTENT_REF_RE.search(rest)),
         }
     return data
 
@@ -364,7 +414,10 @@ def pick_root(resolved, roots, container):
     return ranked[0] if ranked else None
 
 
-def unredact(dirpath, pattern, size):
+UNREDACT_MAX_DIRS = 60         # distinct folders we will list in one run
+
+
+def unredact(entries, dirpath, pattern, size):
     """Turn '0{5}).blend' back into '001 (4).blend' by looking on disk.
 
     The dump elides filenames as <first char>{<n hidden>}<literal tail>. The
@@ -377,10 +430,6 @@ def unredact(dirpath, pattern, size):
     pre, hidden, suf = m.group("pre"), int(m.group("n")), m.group("suf")
     want = len(pre) + hidden + len(suf)
     hits = []
-    try:
-        entries = os.listdir(dirpath)
-    except OSError:
-        return pattern
     for entry in entries:
         if len(entry) != want or not entry.startswith(pre) or not entry.endswith(suf):
             continue
@@ -391,6 +440,91 @@ def unredact(dirpath, pattern, size):
         if st.st_size == size:
             hits.append(entry)
     return hits[0] if len(hits) == 1 else pattern
+
+
+def unredact_rows(rows):
+    """Recover the real filenames of `rows`, in place.
+
+    Costs one directory listing per distinct FOLDER, cached here so a dozen
+    stuck files in one folder cost one listing rather than a dozen. Measured at
+    2ms for the 18 folders of a real 24-file stuck set: a folder holding a
+    stuck upload has just been touched by the daemon, so it is warm. A COLD
+    File Provider listing is a server round trip and a different matter, which
+    is why only rows that actually get NAMED downstream are passed in, and why
+    the number of distinct folders is capped.
+    """
+    listings = {}
+    for r in rows:
+        dirpath = r.get("dirpath")
+        if not dirpath or "{" not in r["name"]:
+            continue
+        if dirpath not in listings:
+            if len(listings) >= UNREDACT_MAX_DIRS:
+                continue
+            try:
+                listings[dirpath] = os.listdir(dirpath)
+            except OSError:
+                listings[dirpath] = []
+        r["name"] = unredact(listings[dirpath], dirpath, r["name"], r["size"])
+
+
+# The client stages every upload as 100 MB chunks inside its File Provider
+# extension's container, and never deletes them - not even after a transfer that
+# succeeded. Upstream bug, open since 2025-11:
+#
+#     https://github.com/nextcloud/desktop/issues/8995
+#
+# A maintainer traced it to NextcloudKit failing to clean up its own chunks; no
+# crash is involved, the files are simply left behind. Every RETRY stages a
+# fresh copy too, so a file that failed three times sits on disk four times.
+# Nine days of uploads and retries left 134 GB here on the machine this was
+# written on - a third of the disk, invisible in the client.
+#
+# Walking this is NOT the thing the tool refuses to do. It is a plain local
+# directory: no File Provider, so no server round trips and no chance of
+# materialising anything. Measured at 0.10s for 1581 files.
+CHUNKS_WORTH_SAYING = 1024 ** 3     # below a GB it is not worth a line
+CHUNK_TTL = 3600                    # re-walk the staging area at most hourly
+CHUNK_PREFIX = "__fpfsdocID"        # the staging dirs, and nothing else in tmp
+CHUNK_CACHE = os.path.expanduser(
+    "~/Library/Containers/com.nextcloud.desktopclient.FileProviderExt/Data/tmp")
+
+
+def chunk_cache(path=CHUNK_CACHE):
+    """How much disk the client's leaked upload staging is holding."""
+    if not os.path.isdir(path):
+        return None
+    dirs = files = total = 0
+    newest = 0.0
+    try:
+        entries = os.listdir(path)
+    except OSError:
+        return None
+    for entry in entries:
+        # Only the upload staging directories. `tmp` also holds a handful of
+        # CFNetworkDownload scratch files and item-id folders - 0.15 GB against
+        # 133.96 GB here - and counting things the cleanup will not remove would
+        # mean the figure reported never matches the space actually freed.
+        if not entry.startswith(CHUNK_PREFIX):
+            continue
+        full = os.path.join(path, entry)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            continue
+        dirs += 1
+        newest = max(newest, st.st_mtime)
+        for dirpath, _dirnames, filenames in os.walk(full):
+            for name in filenames:
+                try:
+                    total += os.lstat(os.path.join(dirpath, name)).st_size
+                    files += 1
+                except OSError:
+                    continue
+    return {"path": path, "dirs": dirs, "files": files, "bytes": total,
+            "newest_mtime": newest}
 
 
 def scan_root(root):
@@ -419,7 +553,8 @@ def scan_root(root):
 
 
 # ------------------------------------------------------------------ analysis --
-def build_report(data, roots, container=None, want_files=False):
+def build_report(data, roots, container=None, want_files=False,
+                 file_budget=40):
     stuck_ids = data["no_server"] | set(data["failed"])
     parents = {data["items"][i]["parent"] for i in stuck_ids
                if i in data["items"]}
@@ -433,11 +568,6 @@ def build_report(data, roots, container=None, want_files=False):
             continue
     resolved = resolve_parents(parents, dev) if (parents and dev) else {}
     root = pick_root(resolved, roots, container)
-
-    # Un-redacting reads one directory per affected folder. Fine for a handful
-    # of stuck files, wasteful for thousands - and on a File Provider folder a
-    # directory listing is a server round trip.
-    do_unredact = want_files and len(stuck_ids) <= 200
 
     rows, unplaced, stranded = [], 0, 0
     for doc in sorted(stuck_ids):
@@ -456,19 +586,68 @@ def build_report(data, roots, container=None, want_files=False):
                 # it is a normal relative path.
                 rel = unicodedata.normalize("NFC", dirpath)
                 stranded += 1
-        name = item["name"]
-        if do_unredact and dirpath:
-            name = unredact(dirpath, name, item["size"])
-        rows.append({"folder": rel, "name": name, "size": item["size"],
+        rows.append({"folder": rel, "name": item["name"], "size": item["size"],
                      "dataless": item["dataless"],
-                     "fail": data["failed"].get(doc)})
+                     "has_content": item.get("has_content", True),
+                     "fail": data["failed"].get(doc),
+                     "dirpath": dirpath})
+
+    # Files with no data behind them. The daemon opens one to upload it, finds
+    # nothing, and fails with NSCocoaErrorDomain 256 - which the FP dump does
+    # NOT carry, so without this these rows look exactly like healthy queued
+    # ones. Five such files sat in a queue reporting error=None for as long as
+    # they existed; the user spotted them, the tool did not.
+    #
+    # Two steps on purpose. The missing content reference is a free filter that
+    # throws away ~96% of items, but absence of a hint is not evidence. The
+    # verdict is st_blocks == 0 - no blocks allocated is a fact, and it is
+    # checked on the handful of survivors, never on the whole queue.
+    candidates = [r for r in rows
+                  if not r["has_content"] and not r["dataless"]
+                  and r["size"] > 0 and r["dirpath"]]
+    unredact_rows(candidates)
+    broken = []
+    for r in candidates:
+        try:
+            if os.lstat(os.path.join(r["dirpath"], r["name"])).st_blocks == 0:
+                broken.append(r)
+        except OSError:
+            continue
+    if broken:
+        ids = {id(r) for r in broken}
+        rows = [r for r in rows if id(r) not in ids]
+
+    # Names arrive redacted, and are only worth recovering for the rows that get
+    # NAMED downstream: every failed one (those are what a human has to act on,
+    # and they are listed outright) plus the largest few, which is all a file
+    # list ever shows. The rest of the backlog is summarised per folder and
+    # never named, so it needs no listing at all.
+    #
+    # This was previously gated on `len(stuck_ids) <= 200`, counting the WHOLE
+    # backlog rather than the rows on screen - so any ordinary multi-thousand
+    # file upload switched un-redaction off entirely and every name rendered as
+    # 'S{40}2.mov'. That also silently broke "reveal in Finder": the path built
+    # from a redacted name does not exist, and `open -R` on a missing path does
+    # nothing at all.
+    if want_files:
+        failed = [r for r in rows if r["fail"]]
+        rest = sorted((r for r in rows if not r["fail"]),
+                      key=lambda r: -r["size"])[:file_budget]
+        unredact_rows(failed + rest)
+
+    # Skipped files leave the backlog entirely - see SKIPPED_CODES. They are
+    # always un-redacted above (they all carry a `fail`), so the section that
+    # reports them can name them, which is the whole point of having one.
+    skipped = [r for r in rows if is_skipped(r)]
+    rows = [r for r in rows if not is_skipped(r)]
 
     by_folder = defaultdict(lambda: {"files": 0, "bytes": 0})
     for r in rows:
         by_folder[r["folder"]]["files"] += 1
         by_folder[r["folder"]]["bytes"] += r["size"]
 
-    return {"root": root, "rows": rows, "by_folder": by_folder,
+    return {"root": root, "rows": rows, "skipped": skipped, "broken": broken,
+            "by_folder": by_folder,
             "unplaced": unplaced, "stranded": stranded}
 
 
@@ -507,7 +686,20 @@ def load_history(path):
     return samples if isinstance(samples, list) else []
 
 
-def save_history(path, samples):
+def load_chunks(path):
+    """The last chunk-cache reading, if one was stored. See CHUNK_TTL."""
+    try:
+        with open(os.path.expanduser(path), "r") as fh:
+            blob = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(blob, dict) or blob.get("version") != STATE_VERSION:
+        return None
+    stored = blob.get("chunks")
+    return stored if isinstance(stored, dict) else None
+
+
+def save_history(path, samples, chunks=None):
     """Write samples back, atomically. Never raises: the menu bar must not die
     because a cache directory is read-only."""
     path = os.path.expanduser(path)
@@ -516,7 +708,8 @@ def save_history(path, samples):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w") as fh:
-            json.dump({"version": STATE_VERSION, "samples": samples}, fh)
+            json.dump({"version": STATE_VERSION, "samples": samples,
+                       "chunks": chunks}, fh)
         os.replace(tmp, path)
     except OSError:
         pass
@@ -558,10 +751,16 @@ def _since_reset(samples):
 def analyse(data, rep, samples, now=None):
     """What the sync is doing, as one verdict plus the numbers behind it.
 
-    Three states, because the two the tool had were not enough to tell the truth
-    with: a queue that is being worked through is not the same event as a queue
-    nothing is happening to, and calling both "attention" made the alert
-    meaningless during any large upload.
+    Five states, and each split was forced by the same mistake made one level
+    higher up. Two states called a healthy 37 GB upload "stuck" because the
+    files in the queue were, individually, not on the server. Adding a third
+    fixed that and left a subtler version of it: ANY abandoned file flipped the
+    whole verdict to red, so 105 files the daemon had given up on turned the bar
+    red while the other 853 uploaded past them perfectly well.
+
+    What earns red is not that something has failed. It is that nothing is going
+    to finish without you. A queue that is still draining is amber - some of it
+    needs a hand - and it goes red when the part that could still move is gone.
     """
     now = now if now is not None else time.time()
     rows = rep["rows"]
@@ -622,13 +821,30 @@ def analyse(data, rep, samples, now=None):
                     still_for = now - s["t"]
                     break
 
-    busy = bool(rows) or up_live or down_live
-    if gave_up:
-        state = "error"
-    elif not busy:
+    # Broken files count as work outstanding even though they are not in `rows`.
+    # Leaving them out entirely would let the tool report `ok` while files that
+    # can never sync sit on disk - the one failure mode worse than a false red.
+    broken = len(rep.get("broken") or ())
+    busy = bool(rows) or bool(broken) or up_live or down_live
+    # Everything left in the queue has been abandoned AND there is no transfer
+    # still running: this backlog will not shrink on its own. The transfer check
+    # matters because the daemon's progress session outlives the items in it -
+    # while bytes are demonstrably moving, "nothing can finish" is not true yet.
+    # A broken file can never finish on its own, so it is a dead end in exactly
+    # the sense this test means. With nothing else queued and nothing moving,
+    # five hollow files ARE "nothing is going to finish without you" - red.
+    dead_end = (bool(rows) or bool(broken)) and gave_up >= len(rows) \
+        and not (up_live or down_live)
+    if not busy:
         state = "ok"
+    elif dead_end:
+        state = "error"
     elif moving is False:
         state = "stalled"
+    elif gave_up:
+        # Draining, but leaving casualties behind. Amber, not red: the queue is
+        # working, and these files will still be here when it finishes.
+        state = "syncing_stuck"
     else:
         # Includes "not enough history yet": a tool that has just started
         # watching has no grounds to call anything stuck.
@@ -644,21 +860,34 @@ def analyse(data, rep, samples, now=None):
 
 
 # ------------------------------------------------------------------- render --
+# Colour is the verdict, in the terminal exactly as in the menu bar. "ok" is
+# deliberately UNcoloured (bold only): the terminal's default foreground is the
+# same trick the menu bar's template icon plays - white on a dark background,
+# black on a light one - so plain text is the honest equivalent of the white
+# icon, and green is left to mean "working" and nothing else.
 STATE_BADGE = {
-    "ok":      ("GRN", "UP TO DATE"),
-    "syncing": ("YEL", "SYNCING"),
-    "stalled": ("RED", "STALLED"),
-    "error":   ("RED", "STUCK"),
+    "ok":            ("BLD", "UP TO DATE"),
+    "syncing":       ("GRN", "SYNCING"),
+    "syncing_stuck": ("YEL", "SYNCING"),
+    "stalled":       ("RED", "STALLED"),
+    "error":         ("RED", "STUCK"),
 }
+# The states in which the queue is still being worked through. Anything that
+# reads as "a backlog is normal right now" must test against this, not against
+# "syncing" alone - that omission is what made the amber state describe its own
+# files as stranded.
+MOVING = ("syncing", "syncing_stuck")
 ARROW = {"up": "↑", "down": "↓", "both": "↕"}
 
 
-def render(data, rep, scan, args, prog=None, archived=()):
+def render(data, rep, scan, args, prog=None, archived=(), chunks=None):
     out = []
     prog = prog or {}
     name = data["display_name"] or "cloud sync"
     state = prog.get("state", "ok")
     colour, label = STATE_BADGE.get(state, STATE_BADGE["ok"])
+    if state == "syncing_stuck":
+        label = "SYNCING - %d STUCK" % prog.get("gave_up", 0)
     colour = getattr(C, colour)
 
     out.append("%s%s%s  %s%s%s   %s"
@@ -669,7 +898,10 @@ def render(data, rep, scan, args, prog=None, archived=()):
     pct, rate, eta = (prog.get("percent"), prog.get("rate_bytes_per_s"),
                       prog.get("eta_seconds"))
     if total:
-        frac = (pct or 0) / 100.0
+        # The bar is drawn from the same clamped number as the text, so a full
+        # bar and "99.9%" can never appear on the same line.
+        shown = show_percent(pct, finished=(state == "ok")) or 0.0
+        frac = shown / 100.0
         tail = ""
         if rate:
             tail = "   %s/s   ~%s left" % (human(rate), human_time(eta))
@@ -677,7 +909,7 @@ def render(data, rep, scan, args, prog=None, archived=()):
             # Not "0 B/s": with one reading there is nothing to compare against.
             tail = "   %smeasuring…%s" % (C.DIM, C.OFF)
         out.append("%s %s %s %s / %s%s"
-                   % (bar(frac), ("%5.1f%%" % (frac * 100)),
+                   % (bar(frac), ("%5.1f%%" % shown),
                       ARROW.get(prog.get("direction"), " "),
                       human(done or 0), human(total), tail))
     else:
@@ -697,9 +929,12 @@ def render(data, rep, scan, args, prog=None, archived=()):
         # being worked through, "exists only on this Mac" is just what a file
         # waiting its turn looks like, and shouting about it buries the case
         # where it is actually true.
-        if state == "syncing":
+        if state in MOVING:
             flag = "%s QUEUED %s" % (C.YEL + C.BLD, C.OFF)
             note = "%swaiting to upload - the queue is moving%s" % (C.DIM, C.OFF)
+            if state == "syncing_stuck":
+                note = ("%sthe queue is moving - but not all of it, see below%s"
+                        % (C.DIM, C.OFF))
         else:
             flag = "%s NOT ON SERVER %s" % (C.RED + C.BLD, C.OFF)
             note = "%sthese exist ONLY on this Mac%s" % (C.YEL, C.OFF)
@@ -729,6 +964,43 @@ def render(data, rep, scan, args, prog=None, archived=()):
         out.append("%sNOT ON SERVER   none - everything local has been uploaded%s"
                    % (C.GRN, C.OFF))
 
+    broken_rows = rep["broken"]
+    if broken_rows:
+        out.append("")
+        out.append("%sBROKEN%s  %d files   %s   %sno data on disk - these can "
+                   "never upload%s"
+                   % (C.RED + C.BLD, C.OFF, len(broken_rows),
+                      human(sum(r["size"] for r in broken_rows)), C.YEL, C.OFF))
+        for r in sorted(broken_rows, key=lambda r: -r["size"])[:args.limit]:
+            out.append("  %10s  %s/%s" % (human(r["size"]), r["folder"], r["name"]))
+        if len(broken_rows) > args.limit:
+            out.append("  %s… %d more%s"
+                       % (C.DIM, len(broken_rows) - args.limit, C.OFF))
+        out.append("  %sthe file is empty on disk AND absent from the server, so "
+                   "the content is in neither place%s" % (C.DIM, C.OFF))
+
+    skipped = rep["skipped"]
+    if skipped:
+        out.append("")
+        out.append("%sSKIPPED%s  %d files   %s   %sthe client excludes these "
+                   "by rule - they will never sync%s"
+                   % (C.DIM + C.BLD, C.OFF, len(skipped),
+                      human(sum(r["size"] for r in skipped)), C.DIM, C.OFF))
+        by_name = defaultdict(lambda: {"files": 0, "bytes": 0})
+        for r in skipped:
+            by_name[r["name"]]["files"] += 1
+            by_name[r["name"]]["bytes"] += r["size"]
+        for name, agg in sorted(by_name.items(), key=lambda kv: -kv[1]["files"]):
+            out.append("  %s%10s %4d  %s%s"
+                       % (C.DIM, human(agg["bytes"]), agg["files"], name, C.OFF))
+
+    if args.files and skipped:
+        out.append("")
+        out.append("%sskipped files%s" % (C.BLD, C.OFF))
+        for r in sorted(skipped, key=lambda r: -r["size"])[:args.limit_files]:
+            out.append("  %s%10s  %s/%s%s"
+                       % (C.DIM, human(r["size"]), r["folder"], r["name"], C.OFF))
+
     if args.files and rows:
         out.append("")
         out.append("%sstuck files, largest first%s" % (C.BLD, C.OFF))
@@ -741,13 +1013,22 @@ def render(data, rep, scan, args, prog=None, archived=()):
                        % (human(r["size"]), r["folder"], r["name"], why))
 
     out.append("")
+    if chunks and chunks["bytes"] >= CHUNKS_WORTH_SAYING:
+        out.append("%sUPLOAD CHUNKS%s  %s in %d staging folders   %s%s%s"
+                   % (C.YEL + C.BLD, C.OFF, human(chunks["bytes"]),
+                      chunks["dirs"], C.DIM, chunks["path"], C.OFF))
+        out.append("  %sthe client stages uploads here and never cleans up "
+                   "(nextcloud/desktop#8995)%s" % (C.DIM, C.OFF))
     if data["pending_deletes"]:
         out.append("%sPENDING DELETES%s %d queued against the server"
                    % (C.YEL, C.OFF, len(data["pending_deletes"])))
-    if data["error_counts"]:
+    # Skipped codes are reported in their own section above; repeating them here
+    # under the word ERRORS is what made 15 excluded files look like 15 faults.
+    errors = {code: count for code, count in data["error_counts"].items()
+              if code not in SKIPPED_CODES}
+    if errors:
         out.append("%sERRORS%s" % (C.BLD, C.OFF))
-        for code, count in sorted(data["error_counts"].items(),
-                                  key=lambda kv: -kv[1]):
+        for code, count in sorted(errors.items(), key=lambda kv: -kv[1]):
             out.append("  %5d x  FP %-6d %s"
                        % (count, code, FP_ERRORS.get(code, "unknown")))
     if scan:
@@ -845,16 +1126,35 @@ def main():
     samples = load_history(args.state) if args.state else []
     while True:
         data = parse_dump(run_dump(domain))
+        # --json feeds a renderer that names files in two places at once (the
+        # abandoned list AND the per-folder breakdown), so it needs more names
+        # resolved than the CLI's own single list does.
         rep = build_report(data, roots, container=container,
-                           want_files=args.files or args.json)
+                           want_files=args.files or args.json,
+                           file_budget=100 if args.json else args.limit_files)
         scan = scan_root(rep["root"]) if (args.scan and rep["root"]) else None
+
+        # Measuring the staging area means walking every chunk file, and it does
+        # not change fast: it only grows while an upload runs, and the whole
+        # point of the bug is that nothing ever shrinks it. Once an hour is
+        # ample, so a run with --state reuses the last reading rather than
+        # walking 1500+ files again. Without --state it is measured every time,
+        # which is the honest default for a tool that promises to write nothing.
+        chunks, chunks_at = None, 0.0
+        if args.state:
+            cached = load_chunks(args.state)
+            if cached and time.time() - (cached.get("t") or 0) < CHUNK_TTL:
+                chunks, chunks_at = cached.get("data"), cached.get("t") or 0.0
+        if chunks is None:
+            chunks, chunks_at = chunk_cache(), time.time()
 
         now = time.time()
         prog = analyse(data, rep, samples, now)
         samples = [s for s in samples if s["t"] >= now - HISTORY_KEEP]
         samples.append(prog["sample"])
         if args.state:
-            save_history(args.state, samples)
+            save_history(args.state, samples,
+                         {"t": chunks_at, "data": chunks} if chunks else None)
 
         if args.json:
             print(json.dumps({
@@ -886,15 +1186,52 @@ def main():
                         for r in sorted(rep["rows"], key=lambda r: -r["size"])
                     ],
                 },
+                # No data behind them: the daemon cannot read them, so they can
+                # never upload. The error is NSCocoaErrorDomain, which the FP
+                # dump does not carry - without this they look like healthy
+                # queued files. Deliberately NO bulk action offered.
+                "broken": {
+                    "files": len(rep["broken"]),
+                    "bytes": sum(r["size"] for r in rep["broken"]),
+                    "file_list": [
+                        {"folder": r["folder"], "name": r["name"],
+                         "bytes": r["size"]}
+                        for r in sorted(rep["broken"], key=lambda r: -r["size"])
+                    ],
+                },
+                # Excluded by the client's own rules, NOT failures - kept out of
+                # not_on_server so they cannot inflate a stuck count or stop the
+                # queue from ever emptying. Named, because a file that will never
+                # sync exists only on this Mac and the user may want it gone.
+                "skipped": {
+                    "files": len(rep["skipped"]),
+                    "bytes": sum(r["size"] for r in rep["skipped"]),
+                    "file_list": [
+                        {"folder": r["folder"], "name": r["name"],
+                         "bytes": r["size"],
+                         "error": (r["fail"] or {}).get("code")}
+                        for r in sorted(rep["skipped"],
+                                        key=lambda r: (r["folder"], r["name"]))
+                    ],
+                },
+                # Leaked upload staging - see CHUNK_CACHE. Reported ALWAYS, not
+                # only when the queue is empty: "a third of your disk is gone"
+                # is worth knowing mid-sync too, and hiding it until the queue
+                # happens to be idle means most people never see it.
+                "chunk_cache": chunks,
                 "pending_deletes": len(data["pending_deletes"]),
-                "errors": {str(k): v for k, v in data["error_counts"].items()},
+                # Skipped codes are reported under "skipped", not here: a rule
+                # being applied is not an error, and listing it as one is what
+                # made 15 excluded files read as 15 faults.
+                "errors": {str(k): v for k, v in data["error_counts"].items()
+                           if k not in SKIPPED_CODES},
                 "on_disk": scan,
                 "archived_folders": [os.path.basename(a) for a in archived],
             }, indent=2, ensure_ascii=False))
         else:
             if args.watch:
                 print("\033[2J\033[H", end="")
-            print(render(data, rep, scan, args, prog, archived))
+            print(render(data, rep, scan, args, prog, archived, chunks))
 
         if not args.watch:
             return 0

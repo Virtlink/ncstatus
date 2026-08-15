@@ -33,13 +33,13 @@ your files, the whole report takes about **two seconds**.
 $ ncstatus
 
 Nextcloud  STUCK   /Users/you/Library/CloudStorage/Nextcloud-cloud.example.com-you
-████████████░░░░░░░░░░░░  61.2% ↑ 2.68 GB / 4.38 GB
+no transfer in progress
 
  NOT ON SERVER   3 files   1.42 GB   these exist ONLY on this Mac
      1.31 GB    2  Projects/RenderAssets/Interiors
       112 MB    1  Documents/Scans
   why: create-item → cannot synchronize (the server refused the operation)
-  2 of them have been GIVEN UP on (no further retries), last tried 21h25m ago
+  3 of them have been GIVEN UP on (no further retries), last tried 21h25m ago
 
 PENDING DELETES  2057 queued against the server
 ERRORS
@@ -65,17 +65,33 @@ Nextcloud  SYNCING   /Users/you/Library/CloudStorage/Nextcloud-cloud.example.com
  QUEUED   1284 files   15.30 GB   waiting to upload - the queue is moving
 ```
 
-Three verdicts, and they mean different things:
+And a *few* abandoned files is not the same as an abandoned sync. The two get
+separate verdicts, because a queue that is still draining does not need you
+right now — the files it has given up on will still be there when it finishes:
+
+```
+Nextcloud  SYNCING - 12 STUCK   /Users/you/Library/CloudStorage/Nextcloud-cloud.example.com-you
+██████████████████████░░  91.8% ↑ 19.64 GB / 21.40 GB   1.2 MB/s   ~24m11s left
+
+ QUEUED   431 files   1.76 GB   the queue is moving - but not all of it, see below
+```
+
+Five verdicts, and they mean different things:
 
 | | |
 |---|---|
+| `UP TO DATE` | Nothing queued, nothing transferring. |
 | `SYNCING` | The queue is being worked through. Percentage and ETA are measured over 15 minutes, not one tick. |
+| `SYNCING - N STUCK` | The queue is moving, but it is leaving `N` files behind. Deal with them whenever; the rest is fine. |
 | `STALLED` | There is a backlog and **nothing has moved for ten minutes**. Nobody will tell you this otherwise. |
-| `STUCK` | The OS has stopped retrying (`next: never`). These need you. |
+| `STUCK` | Nothing left in the queue is still being retried (`next: never`). Nothing will finish without you. |
 
-There is also an optional **menu-bar icon** (SwiftBar) in the same three states —
-amber with a live percentage and ETA while it works, red only when it is not.
-Click through to jump straight to the affected files in the Finder.
+There is also an optional **menu-bar icon** (SwiftBar) in the same five states —
+white when there is nothing to do, green while it works, amber when it works but
+is leaving files behind, red when nothing is moving at all. Click through to jump
+straight to the affected files in the Finder; abandoned ones are named first, so
+a handful of casualties is not buried under a thousand files that are simply
+waiting their turn.
 
 ## Read-only, and it stays that way
 
@@ -91,6 +107,32 @@ that path.
 
 It touches **only Nextcloud folders**. Google Drive and OneDrive are network
 filesystems where merely walking the tree is slow and can pull data down.
+
+### The one thing that deletes is a separate program
+
+`ncstatus-cleanup` can move **skipped** files — the ones your client excludes
+from sync by rule, so they will never upload — to the Trash. It is a different
+executable for a reason: the value of a diagnostic is that you can trust it not
+to touch anything, and a tool that sometimes deletes is not that tool. `ncstatus`
+itself is unchanged and still writes nothing.
+
+Even then it only ever moves what you tick in a list, it re-reads the file list
+at the moment you confirm rather than trusting the menu you clicked, it refuses
+anything that is not a plain file inside the sync root, and it uses the Trash —
+so a wrong selection costs a drag from the Trash, not a restore from backup.
+
+The same tool can empty the client's **leaked upload staging**. Large uploads are
+cut into 100 MB chunks stored under the File Provider extension's container, and
+the client never deletes them — not even after a transfer that succeeded, and
+every retry leaves another copy
+([nextcloud/desktop#8995](https://github.com/nextcloud/desktop/issues/8995), open
+since November 2025). On the machine this was written on that had reached
+**134 GB**, a third of the disk, entirely invisible from the client. ncstatus
+reports the size whenever it is over a gigabyte, and offers to clear it only
+when the sync is idle, nothing has been staged for ten minutes, and the client is
+closed. That one deletes outright rather than trashing — trashing 134 GB frees
+nothing until you empty it — which is why it names the exact directory and asks
+you to confirm.
 
 ## Install
 

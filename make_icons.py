@@ -3,8 +3,9 @@
 
 Run with a Python that has Pillow:   /usr/bin/python3 make_icons.py
 
-One shape, two colours: the Nextcloud mark in brand blue when all is well, in
-red when something needs attention. Colour IS the state.
+One shape, four colours - white when there is nothing to do, green while it
+works, amber when it works but is leaving files behind, red when nothing is
+moving. Colour IS the state; the mark never changes.
 
 That is a deliberate choice, arrived at after trying the obvious thing. A
 warning triangle with a small Nextcloud badge on it looks fine as a drawing and
@@ -29,11 +30,15 @@ CONTENT_H = 16         # how much of that height the artwork fills
 # invisible on the default light bar - the exact trap the white badge fell into.
 WHITE = (255, 255, 255, 255)
 RED = (255, 45, 32, 255)       # attention - stays a real colour, not a template
-# Working, not broken. Amber has to carry that on its own, so like RED it ships
-# as a real colour: a template image would be flattened to the system tint and
-# the distinction between "syncing" and "stuck" - the entire point of having a
-# third icon - would vanish into a monochrome mark.
-AMBER = (255, 149, 0, 255)
+# The three working colours all ship as REAL colours for the same reason: a
+# template image is flattened to the system tint, and the difference between
+# them - which is the entire signal - would vanish into one monochrome mark.
+#
+# GREEN is deliberately a shade darker than the system green: at 16px on a
+# WHITE menu bar the brighter one reads as pale grey, and this icon has to be
+# unmistakably not-amber on both backgrounds.
+GREEN = (40, 185, 75, 255)     # working, and nothing needs you
+AMBER = (255, 149, 0, 255)     # working, but leaving files behind
 
 # Mark geometry, in units of the logo's own proportions. DRAW_SCALE is chosen so
 # the artwork comes out comfortably LARGER than the final size: the last step
@@ -46,12 +51,17 @@ DRAW_SCALE = 4.6
 BIG_R, SMALL_R, GAP, STROKE = 26, 13, 34, 8
 
 
-def mark(colour):
+def mark(colour, fill=None):
     """The Nextcloud mark: one large ring flanked by two smaller ones.
 
     Kept as rings. Solid dots were tried and are worse - the three circles
     overlap by design, so filled they merge into one blob, and spacing them out
     to fix that loses the silhouette entirely.
+
+    `fill` colours the INSIDE of the big ring, which is otherwise transparent.
+    That is the one variation the shape tolerates: it changes nothing about the
+    silhouette, so the icon still reads as the same mark at 16px, but the centre
+    going solid is obvious at a glance.
     """
     sc = DRAW_SCALE
     big_r, small_r, gap = BIG_R * sc, SMALL_R * sc, GAP * sc
@@ -63,6 +73,11 @@ def mark(colour):
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     cx, cy = width / 2.0, height / 2.0
+    if fill:
+        # Drawn FIRST, out to the ring's own path radius, so the three outlines
+        # land on top of it. PIL draws outlines inward, so the big ring covers
+        # this disc's outer edge exactly and no seam can show between them.
+        d.ellipse([cx - big_r, cy - big_r, cx + big_r, cy + big_r], fill=fill)
     for dx, r in ((-gap, small_r), (0.0, big_r), (gap, small_r)):
         d.ellipse([cx + dx - r, cy - r, cx + dx + r, cy + r],
                   outline=colour, width=stroke)
@@ -107,6 +122,25 @@ def save(img, name):
 
 
 if __name__ == "__main__":
-    for colour, name in ((WHITE, "ok"), (AMBER, "sync"), (RED, "alert")):
+    for colour, name in ((WHITE, "ok"), (GREEN, "sync"),
+                         (AMBER, "warn"), (RED, "alert")):
         save(mark(colour), name)
         print("wrote %s.png" % name)
+
+    # "Everything is synced, but the client is sitting on a great deal of disk."
+    # The healthy mark with its centre filled red - same silhouette, so it reads
+    # as the same icon rather than as the alert one, but plainly not plain.
+    #
+    # It CANNOT be a template image: a template is masked by alpha and repainted
+    # in the system tint, which would discard the red that is the entire point.
+    #
+    # So the rings ship WHITE, like the other real-colour icons - and NOT in two
+    # appearance variants, which was tried first and is wrong. `AppleInterface-
+    # Style` describes the SYSTEM THEME, which is what the dropdown background
+    # follows. The MENU BAR follows the desktop picture instead, so Light mode
+    # with a dark wallpaper gives a dark bar - and the "light" variant put black
+    # rings on it, invisible. There is no API here that answers the question we
+    # actually have, so guess in the direction that degrades gracefully: white
+    # rings on a light bar go faint, but the red centre still carries the signal.
+    save(mark(WHITE, fill=RED), "okchunks")
+    print("wrote okchunks.png")

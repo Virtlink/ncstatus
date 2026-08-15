@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Delete files the sync client refuses to upload — with your say-so, item by item.
+
+`ncstatus` reports; this deletes. They are separate programs on purpose. The
+whole value of the reporting tool is that you can trust it not to touch
+anything, and a single code path that sometimes deletes is not that tool.
+
+What it does:
+  1. asks `ncstatus --json` which files are SKIPPED (excluded from sync by the
+     client's own rules — they will never upload, so they exist only here)
+  2. shows them in a list you can multi-select
+  3. moves the ones you pick to the Trash
+
+Nothing is erased. Items go to the Trash with Put Back intact, so a wrong
+selection costs a drag, not a restore from backup.
+
+    ncstatus-cleanup            pick from a list, then trash the selection
+    ncstatus-cleanup --list     print the skipped files and exit (no dialogs)
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+NCSTATUS = os.path.join(HERE, "ncstatus")
+TITLE = "ncstatus — skipped files"
+
+
+def human(n):
+    if n >= 1024 ** 3:
+        return "%.2f GB" % (n / 1024.0 ** 3)
+    if n >= 1024 ** 2:
+        return "%.0f MB" % (n / 1024.0 ** 2)
+    if n >= 1024:
+        return "%.0f KB" % (n / 1024.0)
+    return "%d B" % n
+
+
+def osa(script):
+    """Run AppleScript, returning stdout. Non-zero exit means the user
+    cancelled - AppleScript raises error -128 for that - which is not a
+    failure and must not look like one."""
+    p = subprocess.run(["/usr/bin/osascript", "-e", script],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    return p.stdout.strip()
+
+
+def as_string(s):
+    """A Python string as an AppleScript string literal."""
+    return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def note(message, icon="note"):
+    osa('display dialog %s with title %s buttons {"OK"} default button "OK" '
+        'with icon %s' % (as_string(message), as_string(TITLE), icon))
+
+
+def read_skipped():
+    """(root, [rows]) straight from ncstatus - never from a cached menu.
+
+    Re-derived at the moment of deleting on purpose: the menu that offered this
+    action may be minutes old, and a file that has since started syncing must
+    not be in the list.
+    """
+    try:
+        out = subprocess.run([NCSTATUS, "--json"], capture_output=True,
+                             text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        note("Could not run ncstatus:\n\n%s" % exc, icon="stop")
+        sys.exit(1)
+    if out.returncode != 0:
+        note("ncstatus failed:\n\n%s" % (out.stderr or "").strip()[:400],
+             icon="stop")
+        sys.exit(1)
+    data = json.loads(out.stdout)
+    return data.get("root"), (data.get("skipped") or {}).get("file_list") or []
+
+
+def resolve(root, row):
+    """Absolute path for a row, or None if it fails any safety check.
+
+    Every check here is about making sure we delete the file we described and
+    nothing else: inside the sync root, still present, and a regular file. A
+    directory is never a candidate - one bad row must not take a subtree.
+    """
+    if not root:
+        return None
+    path = os.path.join(root, row.get("folder", ""), row.get("name", ""))
+    path = os.path.realpath(path)
+    if not (path == os.path.realpath(root)
+            or path.startswith(os.path.realpath(root) + os.sep)):
+        return None
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    return path
+
+
+# The one path this is ever allowed to empty. Hard-coded, and compared against
+# what ncstatus reports rather than trusted from either side alone: this deletes
+# outright rather than trashing, so "which directory" must not be a variable
+# anything else can influence.
+CHUNK_DIR = os.path.expanduser(
+    "~/Library/Containers/com.nextcloud.desktopclient.FileProviderExt/Data/tmp")
+CHUNK_QUIET_FOR = 600          # seconds a staging dir must have sat untouched
+CHUNK_PREFIX = "__fpfsdocID"   # the staging dirs, and nothing else in tmp
+
+
+def client_running():
+    """Is the Nextcloud client or its File Provider extension alive?
+
+    Both are checked: the extension is a separate process and macOS can keep it
+    running - or relaunch it on demand - after the app itself is gone.
+    """
+    for pattern in ("Nextcloud.app/Contents/MacOS/Nextcloud", "FileProviderExt"):
+        if subprocess.run(["/usr/bin/pgrep", "-f", pattern],
+                          capture_output=True).returncode == 0:
+            return True
+    return False
+
+
+def read_state():
+    """The whole ncstatus reading - re-run now, not taken from the menu."""
+    try:
+        out = subprocess.run([NCSTATUS, "--json"], capture_output=True,
+                             text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        note("Could not run ncstatus:\n\n%s" % exc, icon="stop")
+        sys.exit(1)
+    if out.returncode != 0:
+        note("ncstatus failed:\n\n%s" % (out.stderr or "").strip()[:400],
+             icon="stop")
+        sys.exit(1)
+    return json.loads(out.stdout)
+
+
+def purge_staging(chunk_dir):
+    """Remove the upload staging directories under `chunk_dir`.
+
+    (removed, bytes_freed, failures). Split out from the dialogs so the promise
+    that matters can be TESTED rather than asserted: nothing outside `chunk_dir`
+    is ever touched, whatever the directory happens to contain.
+
+    Three things enforce that, and none of them relies on what is in there today:
+
+      * only entries starting with CHUNK_PREFIX are considered at all;
+      * a symlink is skipped, never followed - so a link planted here pointing
+        into the sync folder is simply left alone;
+      * `shutil.rmtree` does not descend through symlinks either, so a link
+        NESTED inside a staging folder is unlinked, not chased. Its target is
+        untouched.
+
+    The sync folder lives under ~/Library/CloudStorage and this lives under
+    ~/Library/Containers - disjoint trees - but the guards above are what make
+    that structural rather than merely true at the moment.
+    """
+    removed = freed = 0
+    failed = []
+    try:
+        entries = sorted(os.listdir(chunk_dir))
+    except OSError as exc:
+        return 0, 0, ["%s: %s" % (chunk_dir, exc)]
+
+    for entry in entries:
+        if not entry.startswith(CHUNK_PREFIX):
+            continue
+        full = os.path.join(chunk_dir, entry)
+        if os.path.islink(full) or os.path.dirname(full) != chunk_dir:
+            continue
+        try:
+            size = sum(os.lstat(os.path.join(dp, f)).st_size
+                       for dp, _dn, fn in os.walk(full, followlinks=False)
+                       for f in fn)
+        except OSError:
+            size = 0
+        try:
+            if os.path.isdir(full):
+                shutil.rmtree(full)
+            else:
+                os.remove(full)
+            removed += 1
+            freed += size
+        except OSError as exc:
+            failed.append("%s — %s" % (entry, exc))
+    return removed, freed, failed
+
+
+def clean_chunks(list_only=False):
+    """Empty the client's leaked upload-chunk staging area.
+
+    This does NOT use the Trash, unlike the skipped-file cleanup. Moving 130 GB
+    to the Trash on a volume that is already 94% full frees nothing until it is
+    emptied, which defeats the entire point. So it is a real delete - and that
+    is exactly why the gates below are stricter and the dialog spells out the
+    path, the size and the count before anything happens.
+    """
+    d = read_state()
+    cc = d.get("chunk_cache") or {}
+    state = (d.get("progress") or {}).get("state")
+
+    if not cc or not cc.get("bytes"):
+        note("No upload chunks to remove.")
+        return 0
+
+    # Gate 1: the path must be the one we know. Never what the JSON says alone.
+    if os.path.realpath(cc.get("path", "")) != os.path.realpath(CHUNK_DIR):
+        note("Refusing to touch an unexpected directory:\n\n%s" % cc.get("path"),
+             icon="stop")
+        return 1
+
+    # Gate 2: nothing outstanding. Mid-transfer, some of these chunks ARE the
+    # transfer - deleting them would break an upload that is working.
+    if state != "ok":
+        note("The sync is not idle (state: %s).\n\n"
+             "Some of these chunks may be in use by a transfer that is running. "
+             "Try again once everything has finished." % state, icon="stop")
+        return 1
+
+    # Gate 3: belt and braces. A transfer could have started between the reading
+    # that drew the menu and this click.
+    age = time.time() - (cc.get("newest_mtime") or 0)
+    if age < CHUNK_QUIET_FOR:
+        note("A staging folder was written %d seconds ago.\n\n"
+             "Waiting until nothing has been touched for %d minutes."
+             % (age, CHUNK_QUIET_FOR // 60), icon="stop")
+        return 1
+
+    # Gate 4: the client must not be running. `state == "ok"` says the queue is
+    # empty NOW; it cannot promise the extension will not start staging a new
+    # upload halfway through a delete that takes a while over 130 GB. Quitting
+    # first removes the race rather than narrowing it.
+    if not list_only and client_running():
+        answer = osa(
+            'display dialog %s with title %s '
+            'buttons {"Cancel", "Quit Nextcloud"} default button "Cancel" '
+            'with icon caution'
+            % (as_string(
+                "Nextcloud is still running.\n\n"
+                "It should be closed before these files are removed, so it "
+                "cannot start writing new chunks while the delete is in "
+                "progress.\n\nQuit Nextcloud and continue?"),
+               as_string(TITLE)))
+        if answer is None or "Quit Nextcloud" not in answer:
+            return 0
+        osa('quit app "Nextcloud"')
+        for _ in range(20):                       # up to ~10s for it to go
+            if not client_running():
+                break
+            time.sleep(0.5)
+        if client_running():
+            note("Nextcloud is still running — nothing was removed.\n\n"
+                 "Quit it by hand and try again.", icon="stop")
+            return 1
+
+    try:
+        entries = sorted(os.listdir(CHUNK_DIR))
+    except OSError as exc:
+        note("Could not read the staging directory:\n\n%s" % exc, icon="stop")
+        return 1
+
+    if list_only:
+        print("path : %s" % CHUNK_DIR)
+        print("state: %s   quiet for: %ds" % (state, age))
+        print("%d folders, %d files, %s"
+              % (cc.get("dirs", 0), cc.get("files", 0), human(cc["bytes"])))
+        staging = [e for e in entries if e.startswith(CHUNK_PREFIX)]
+        print("would remove %d of %d entries (only %s*)"
+              % (len(staging), len(entries), CHUNK_PREFIX))
+        print("client running: %s" % client_running())
+        for e in staging[:8]:
+            print("   %s" % e)
+        if len(staging) > 8:
+            print("   … and %d more" % (len(staging) - 8))
+        skipped_entries = [e for e in entries if not e.startswith(CHUNK_PREFIX)]
+        if skipped_entries:
+            print("left alone: %s" % ", ".join(skipped_entries[:6]))
+        return 0
+
+    ok = osa('display dialog %s with title %s '
+             'buttons {"Cancel", "Execute"} default button "Cancel" '
+             'with icon caution'
+             % (as_string(
+                 "Delete %s of leftover upload chunks?\n\n"
+                 "%d folders, %d files in:\n%s\n\n"
+                 "These are staging copies of files already uploaded to your "
+                 "server. The client should remove them itself and does not "
+                 "(nextcloud/desktop#8995).\n\n"
+                 "This deletes them outright — NOT to the Trash — because "
+                 "trashing them would not free the space until you empty it."
+                 % (human(cc["bytes"]), cc.get("dirs", 0), cc.get("files", 0),
+                    CHUNK_DIR)),
+                as_string(TITLE)))
+    if ok is None or "Execute" not in ok:
+        return 0
+
+    removed, freed, failed = purge_staging(CHUNK_DIR)
+
+    msg = "Removed %d staging folders, freeing %s." % (removed, human(freed))
+    if failed:
+        msg += "\n\n%d could not be removed:\n%s" % (len(failed),
+                                                     "\n".join(failed[:6]))
+    note(msg, icon="stop" if failed else "note")
+    return 0
+
+
+def main():
+    if "--chunks" in sys.argv:
+        return clean_chunks("--list" in sys.argv)
+
+    root, rows = read_skipped()
+
+    live = []
+    for r in rows:
+        path = resolve(root, r)
+        if path:
+            live.append((r, path))
+
+    if "--list" in sys.argv:
+        print("root: %s" % root)
+        print("skipped files: %d (%d resolvable on disk)" % (len(rows), len(live)))
+        for r, path in live:
+            print("  %8s  %s" % (human(r.get("bytes", 0)),
+                                 os.path.join(r.get("folder", "?"),
+                                              r.get("name", "?"))))
+        return 0
+
+    if not live:
+        note("No skipped files to clean up.\n\n"
+             "Nothing is being excluded from sync right now.")
+        return 0
+
+    # Label carries the folder as well as the name: these files are nearly
+    # always the SAME name repeated across many folders (.directory, .DS_Store),
+    # so a list of bare filenames would be a column of identical rows.
+    labels, by_label = [], {}
+    for r, path in live:
+        base = "%s   (%s)" % (os.path.join(r.get("folder", "?"),
+                                           r.get("name", "?")),
+                              human(r.get("bytes", 0)))
+        label = base
+        n = 2
+        while label in by_label:      # identical rows would be unselectable
+            label = "%s [%d]" % (base, n)
+            n += 1
+        labels.append(label)
+        by_label[label] = path
+
+    total = sum(r.get("bytes", 0) for r, _ in live)
+    chosen = osa(
+        'set theList to {%s}\n'
+        'set picked to choose from list theList with title %s with prompt %s '
+        'with multiple selections allowed\n'
+        'if picked is false then return ""\n'
+        'set AppleScript\'s text item delimiters to linefeed\n'
+        'return picked as text'
+        % (", ".join(as_string(l) for l in labels),
+           as_string(TITLE),
+           as_string("These %d files (%s) are excluded from sync and will "
+                     "never upload.\n\nSelect the ones to move to the Trash:"
+                     % (len(live), human(total)))))
+
+    if not chosen:
+        return 0
+    picked = [l for l in chosen.split("\n") if l in by_label]
+    if not picked:
+        return 0
+
+    ok = osa('display dialog %s with title %s buttons {"Cancel", "Move to Trash"} '
+             'default button "Cancel" with icon caution'
+             % (as_string("Move %d file%s to the Trash?\n\n"
+                          "They can be put back from the Trash if this was wrong."
+                          % (len(picked), "" if len(picked) == 1 else "s")),
+                as_string(TITLE)))
+    if ok is None or "Move to Trash" not in ok:
+        return 0
+
+    import Foundation
+
+    mgr = Foundation.NSFileManager.defaultManager()
+    trashed, failed = 0, []
+    for label in picked:
+        url = Foundation.NSURL.fileURLWithPath_(by_label[label])
+        _, _, err = mgr.trashItemAtURL_resultingItemURL_error_(url, None, None)
+        if err is None:
+            trashed += 1
+        else:
+            failed.append("%s — %s" % (os.path.basename(by_label[label]),
+                                       err.localizedDescription()))
+
+    msg = "Moved %d file%s to the Trash." % (trashed,
+                                             "" if trashed == 1 else "s")
+    if failed:
+        msg += "\n\n%d could not be moved:\n%s" % (len(failed),
+                                                   "\n".join(failed[:8]))
+    note(msg, icon="stop" if failed else "note")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
