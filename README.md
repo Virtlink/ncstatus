@@ -82,9 +82,28 @@ Five verdicts, and they mean different things:
 |---|---|
 | `UP TO DATE` | Nothing queued, nothing transferring. |
 | `SYNCING` | The queue is being worked through. Percentage and ETA are measured over 15 minutes, not one tick. |
-| `SYNCING - N STUCK` | The queue is moving, but it is leaving `N` files behind. Deal with them whenever; the rest is fine. |
+| `SYNCING - N STUCK` | The queue is moving, but it is leaving `N` files behind — abandoned, or refused by the server. Deal with them whenever; the rest is fine. |
 | `STALLED` | There is a backlog and **nothing has moved for ten minutes**. Nobody will tell you this otherwise. |
 | `STUCK` | Nothing left in the queue is still being retried (`next: never`). Nothing will finish without you. |
+
+## The file is there. Your changes are not.
+
+A file can be on the server *and* out of date. If you edit something that also
+changed on the server, the client will not guess which version wins — it just
+keeps trying and being refused. Nothing is missing, so nothing reports it
+missing; the folder looks complete and your edit exists on one disk only.
+
+```
+CHANGES NOT UPLOADED  1 file   60 KB   the server has these files, but not your edits
+       60 KB  Notes/ledger.xlsx
+      update-item → Upload rejected: the file changed on the server since it was last synced.
+      12 attempts, last 18m40s ago, next retry in 1h8min
+  the copy on the server is an older version - these changes are only here
+```
+
+`ncstatus` names the file, quotes the server's own reason, and tells you when it
+will be tried again. What to do about it is a judgement call about your data, so
+it stops there and leaves the decision to you.
 
 There is also an optional **menu-bar icon** (SwiftBar) in the same five states —
 white when there is nothing to do, green while it works, amber when it works but

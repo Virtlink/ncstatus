@@ -83,7 +83,54 @@ SKIPPED_CODES = {-2010}
 
 
 def is_skipped(row):
-    return bool(row["fail"]) and row["fail"]["code"] in SKIPPED_CODES
+    # Domain-qualified on purpose. -2010 means "excluded from sync" only in the
+    # File Provider domain; the same number in another domain is a different
+    # error entirely, and treating it as a rule being applied would quietly
+    # drop a real failure out of the accounting.
+    fail = row["fail"]
+    return bool(fail) and fail.get("domain", "FP") == "FP" \
+        and fail["code"] in SKIPPED_CODES
+
+
+def describe_fail(fail):
+    """One human phrase for a failure, whatever domain raised it.
+
+    FP carries no usable message, so the table answers for it. Everything else
+    states its own cause in the dump and is quoted verbatim - inventing a
+    friendlier wording for an error we have seen exactly once is how a
+    diagnostic starts lying.
+    """
+    if not fail:
+        return "unknown"
+    code, domain = fail["code"], fail.get("domain", "FP")
+    if domain == "FP":
+        return FP_ERRORS.get(code, "FP %d" % code)
+    message = (fail.get("message") or "").strip()
+    return message or "%s %d" % (domain, code)
+
+
+def error_label(key):
+    """Render an `error_counts` key - ("FP", -2005) or a bare legacy int."""
+    if isinstance(key, tuple):
+        domain, code = key
+    else:
+        domain, code = "FP", key
+    if domain == "FP":
+        return "FP %-6d %s" % (code, FP_ERRORS.get(code, "unknown"))
+    return "%s %d" % (domain, code)
+
+
+def retry_hint(fail):
+    """When the daemon will try again, as the dump puts it.
+
+    `next` arrives as either `never` or `1786888534 (1h17min)`; the useful half
+    is the parenthesised delta, which is already relative to the reading.
+    """
+    nxt = (fail or {}).get("next") or ""
+    if nxt == "never":
+        return "no further retries"
+    m = re.search(r"\(([^)]+)\)", nxt)
+    return "next retry in %s" % m.group(1) if m else "retry scheduled"
 
 
 # --------------------------------------------------------------- formatting --
@@ -234,12 +281,31 @@ ITEM_RE = re.compile(
     r'^(?P<ind>\s*)<s:docID\((?P<doc>\d+)\)\s+p:fileID\((?P<par>\d+)\)\s+'
     r'n:"(?P<name>.*?)"\s+(?P<rest>.*)$')
 CONTENT_REF_RE = re.compile(r"m:[rwx-]+%<")
+# The error domain is CAPTURED, not assumed. This pattern used to end in a
+# literal `error:'NSError: FP `, so an operation that failed in any OTHER domain
+# matched nothing, never reached `data["failed"]`, and left its row looking
+# perfectly healthy. That is the third bug of this exact shape: it hid the
+# hollow files failing with Cocoa 256 (worked around downstream with st_blocks
+# rather than fixed here), and then it hid a
+#
+#   update-item: 🛑 ... error:'NSError: Cocoa 512 "Upload rejected: the file
+#   changed on the server since it was last synced."'
+#
+# behind a STALLED verdict that could name no file at all - the whole stall was
+# that one file, and the report said only "everything local has been uploaded".
+#
+# FP messages are boilerplate ("The operation couldn't be completed.
+# (NSFileProviderErrorDomain error -2006.)"), which is the reason FP_ERRORS
+# exists at all. Every other domain states a real cause, so it is captured and
+# quoted verbatim - the alternative is guessing, which -2005 already taught us
+# not to do.
 FAIL_RE = re.compile(
     r"i:(?:docID|fileID)\((?P<id>\d+)\)\s+(?P<op>[a-z-]+):\s*\U0001F6D1"
     r".*?last:'(?P<last>\d+)"
     r".*?next:'(?P<next>[^']*)'"
     r".*?count:(?P<count>\d+)"
-    r".*?error:'NSError: FP (?P<code>-?\d+)")
+    r".*?error:'NSError: (?P<domain>[A-Za-z]+) (?P<code>-?\d+)"
+    r'(?:\s+"(?P<message>[^"]*)")?')
 
 
 def section_bounds(lines):
@@ -311,12 +377,17 @@ def parse_dump(text):
         m = FAIL_RE.search(line)
         if m:
             code = int(m.group("code"))
+            domain = m.group("domain")
             data["failed"][int(m.group("id"))] = {
                 "op": m.group("op"), "next": m.group("next"),
                 "count": int(m.group("count")), "code": code,
+                "domain": domain, "message": m.group("message"),
                 "last": int(m.group("last")),
             }
-            data["error_counts"][code] += 1
+            # Keyed by (domain, code): the numbers collide across domains -
+            # Cocoa 512 and an FP -512 are unrelated things - and a bare int
+            # would silently merge them into one tally.
+            data["error_counts"][(domain, code)] += 1
 
     # Local filesystem snapshot: the tree as the daemon sees it on disk.
     for line in lines[fs_at:fp_at]:
@@ -586,7 +657,8 @@ def build_report(data, roots, container=None, want_files=False,
                 # it is a normal relative path.
                 rel = unicodedata.normalize("NFC", dirpath)
                 stranded += 1
-        rows.append({"folder": rel, "name": item["name"], "size": item["size"],
+        rows.append({"doc": doc,
+                     "folder": rel, "name": item["name"], "size": item["size"],
                      "dataless": item["dataless"],
                      "has_content": item.get("has_content", True),
                      "fail": data["failed"].get(doc),
@@ -641,13 +713,28 @@ def build_report(data, roots, container=None, want_files=False,
     skipped = [r for r in rows if is_skipped(r)]
     rows = [r for r in rows if not is_skipped(r)]
 
+    # A file the server ALREADY HAS, whose update keeps being refused. It got
+    # into `stuck_ids` through `failed`, never through `no_server`, and until
+    # now there was nowhere to put it: every file-naming section in this tool
+    # answers "what is missing from the server", so a rejected edit to a file
+    # that is present fell through all of them. Reporting it under NOT ON SERVER
+    # would be a plain lie - the file is there; it is the CHANGES that are not.
+    #
+    # It is the same data risk in a worse disguise. The folder looks synced, the
+    # file looks synced, and the only copy of the edit is on this Mac.
+    rejected = [r for r in rows if r["doc"] not in data["no_server"]]
+    rows = [r for r in rows if r["doc"] in data["no_server"]]
+    # Always named, so always un-redacted - a section whose entire purpose is to
+    # say WHICH file cannot show 'P{10}6.xlsx'. There are only ever a handful.
+    unredact_rows(rejected)
+
     by_folder = defaultdict(lambda: {"files": 0, "bytes": 0})
     for r in rows:
         by_folder[r["folder"]]["files"] += 1
         by_folder[r["folder"]]["bytes"] += r["size"]
 
     return {"root": root, "rows": rows, "skipped": skipped, "broken": broken,
-            "by_folder": by_folder,
+            "rejected": rejected, "by_folder": by_folder,
             "unplaced": unplaced, "stranded": stranded}
 
 
@@ -825,7 +912,14 @@ def analyse(data, rep, samples, now=None):
     # Leaving them out entirely would let the tool report `ok` while files that
     # can never sync sit on disk - the one failure mode worse than a false red.
     broken = len(rep.get("broken") or ())
-    busy = bool(rows) or bool(broken) or up_live or down_live
+    # Rejected updates count too, and for the same reason broken files do: the
+    # file sits on disk with changes that are nowhere else, and no amount of
+    # waiting fixes it. Unlike a SKIPPED file - which is a rule being applied,
+    # and must never pin the queue open - this one genuinely needs a human, so
+    # it is right that `ok` stays out of reach while it is here.
+    rejected = rep.get("rejected") or ()
+    rej_dead = sum(1 for r in rejected if r["fail"]["next"] == "never")
+    busy = bool(rows) or bool(broken) or bool(rejected) or up_live or down_live
     # Everything left in the queue has been abandoned AND there is no transfer
     # still running: this backlog will not shrink on its own. The transfer check
     # matters because the daemon's progress session outlives the items in it -
@@ -833,7 +927,17 @@ def analyse(data, rep, samples, now=None):
     # A broken file can never finish on its own, so it is a dead end in exactly
     # the sense this test means. With nothing else queued and nothing moving,
     # five hollow files ARE "nothing is going to finish without you" - red.
-    dead_end = (bool(rows) or bool(broken)) and gave_up >= len(rows) \
+    #
+    # Counted rather than compared, now that three kinds of work can be
+    # outstanding at once. `outstanding` is everything that has not finished;
+    # `hopeless` is the part of it nothing will retry. Same verdict as the old
+    # `gave_up >= len(rows)` in every case it covered - broken files were always
+    # dead ends, and a rejected update is one only once the daemon has stopped
+    # retrying it. Ours retries in 1h17m, so it is NOT a dead end: red would be
+    # overstating a case the daemon has not given up on.
+    outstanding = len(rows) + broken + len(rejected)
+    hopeless = gave_up + broken + rej_dead
+    dead_end = outstanding > 0 and hopeless >= outstanding \
         and not (up_live or down_live)
     if not busy:
         state = "ok"
@@ -841,9 +945,17 @@ def analyse(data, rep, samples, now=None):
         state = "error"
     elif moving is False:
         state = "stalled"
-    elif gave_up:
+    elif gave_up or rejected:
         # Draining, but leaving casualties behind. Amber, not red: the queue is
         # working, and these files will still be here when it finishes.
+        #
+        # `rejected` belongs here for a reason worth keeping. Every retry of a
+        # refused update ADDS that file's size to the daemon's totals, so the
+        # transfer counter keeps climbing and the seam-cutting in _since_reset
+        # keeps discarding the history that `stalled` needs - the verdict
+        # oscillates between syncing and stalled and can never be relied on to
+        # surface the file. Green with a permanently refused edit underneath it
+        # is the same false all-clear this state was invented to end.
         state = "syncing_stuck"
     else:
         # Includes "not enough history yet": a tool that has just started
@@ -856,6 +968,11 @@ def analyse(data, rep, samples, now=None):
             "moving": moving, "still_for_seconds": still_for,
             "remaining_bytes": remaining, "done_bytes": done or None,
             "total_bytes": total or None, "gave_up": gave_up,
+            "rejected": len(rejected),
+            # What the amber badge counts: files the queue is leaving behind,
+            # whichever way they are being left. The renderers must not add
+            # this up themselves - two of them would drift.
+            "needs_you": gave_up + len(rejected),
             "failing": failing, "sample": now_sample}
 
 
@@ -887,7 +1004,8 @@ def render(data, rep, scan, args, prog=None, archived=(), chunks=None):
     state = prog.get("state", "ok")
     colour, label = STATE_BADGE.get(state, STATE_BADGE["ok"])
     if state == "syncing_stuck":
-        label = "SYNCING - %d STUCK" % prog.get("gave_up", 0)
+        label = "SYNCING - %d STUCK" % prog.get(
+            "needs_you", prog.get("gave_up", 0))
     colour = getattr(C, colour)
 
     out.append("%s%s%s  %s%s%s   %s"
@@ -952,17 +1070,50 @@ def render(data, rep, scan, args, prog=None, archived=(), chunks=None):
         if gave_up:
             worst = gave_up[0]["fail"]
             out.append("  %swhy: %s → %s%s"
-                       % (C.DIM, worst["op"],
-                          FP_ERRORS.get(worst["code"], "FP %d" % worst["code"]),
-                          C.OFF))
+                       % (C.DIM, worst["op"], describe_fail(worst), C.OFF))
             out.append("  %s%d of them have been GIVEN UP on "
                        "(no further retries), last tried %s%s"
                        % (C.RED, len(gave_up),
                           human_age(max(g["fail"]["last"] for g in gave_up)),
                           C.OFF))
+    elif rep.get("rejected"):
+        # "everything local has been uploaded" was FALSE here, and it is the
+        # sentence that made a red STALLED verdict unreadable: every file the
+        # server is missing had indeed arrived, and the one file holding the
+        # sync open was a rejected UPDATE, which this section never counted.
+        out.append("%sNOT ON SERVER   none - but %d file%s changed here and the "
+                   "server refused the update, below%s"
+                   % (C.YEL, len(rep["rejected"]),
+                      " has" if len(rep["rejected"]) == 1 else "s have", C.OFF))
     else:
         out.append("%sNOT ON SERVER   none - everything local has been uploaded%s"
                    % (C.GRN, C.OFF))
+
+    # On the server, but not as it stands here. The file is present at an older
+    # version, so nothing looks missing anywhere - and the edits exist on this
+    # Mac and nowhere else.
+    rejected = rep.get("rejected") or []
+    if rejected:
+        out.append("")
+        out.append("%sCHANGES NOT UPLOADED%s  %d file%s   %s   %sthe server has "
+                   "these files, but not your edits%s"
+                   % (C.RED + C.BLD, C.OFF, len(rejected),
+                      "" if len(rejected) == 1 else "s",
+                      human(sum(r["size"] for r in rejected)), C.YEL, C.OFF))
+        for r in sorted(rejected, key=lambda r: -r["size"])[:args.limit]:
+            fail = r["fail"]
+            out.append("  %10s  %s/%s"
+                       % (human(r["size"]), r["folder"], r["name"]))
+            out.append("      %s%s → %s%s"
+                       % (C.DIM, fail["op"], describe_fail(fail), C.OFF))
+            out.append("      %s%d attempts, last %s, %s%s"
+                       % (C.DIM, fail["count"], human_age(fail["last"]),
+                          retry_hint(fail), C.OFF))
+        if len(rejected) > args.limit:
+            out.append("  %s… %d more%s"
+                       % (C.DIM, len(rejected) - args.limit, C.OFF))
+        out.append("  %sthe copy on the server is an older version - these "
+                   "changes are only here%s" % (C.YEL, C.OFF))
 
     broken_rows = rep["broken"]
     if broken_rows:
@@ -1007,8 +1158,7 @@ def render(data, rep, scan, args, prog=None, archived=(), chunks=None):
         for r in sorted(rows, key=lambda r: -r["size"])[:args.limit_files]:
             why = ""
             if r["fail"]:
-                why = "  %s%s%s" % (C.DIM, FP_ERRORS.get(
-                    r["fail"]["code"], "FP %d" % r["fail"]["code"]), C.OFF)
+                why = "  %s%s%s" % (C.DIM, describe_fail(r["fail"]), C.OFF)
             out.append("  %10s  %s/%s%s"
                        % (human(r["size"]), r["folder"], r["name"], why))
 
@@ -1024,13 +1174,12 @@ def render(data, rep, scan, args, prog=None, archived=(), chunks=None):
                    % (C.YEL, C.OFF, len(data["pending_deletes"])))
     # Skipped codes are reported in their own section above; repeating them here
     # under the word ERRORS is what made 15 excluded files look like 15 faults.
-    errors = {code: count for code, count in data["error_counts"].items()
-              if code not in SKIPPED_CODES}
+    errors = {key: count for key, count in data["error_counts"].items()
+              if not (key[0] == "FP" and key[1] in SKIPPED_CODES)}
     if errors:
         out.append("%sERRORS%s" % (C.BLD, C.OFF))
-        for code, count in sorted(errors.items(), key=lambda kv: -kv[1]):
-            out.append("  %5d x  FP %-6d %s"
-                       % (count, code, FP_ERRORS.get(code, "unknown")))
+        for key, count in sorted(errors.items(), key=lambda kv: -kv[1]):
+            out.append("  %5d x  %s" % (count, error_label(key)))
     if scan:
         out.append("%sON DISK%s  %d files %s materialized  ·  "
                    "%d files %s cloud-only %s(fine - the server has them)%s"
@@ -1186,10 +1335,34 @@ def main():
                         for r in sorted(rep["rows"], key=lambda r: -r["size"])
                     ],
                 },
+                # On the server already, but the server refused the new
+                # contents. Nothing is MISSING anywhere, so every other section
+                # reports clean while the edits sit only on this Mac. Named
+                # individually: "which file" is the entire question a stalled
+                # sync raises, and it had no answer before.
+                "rejected": {
+                    "files": len(rep["rejected"]),
+                    "bytes": sum(r["size"] for r in rep["rejected"]),
+                    "file_list": [
+                        {"folder": r["folder"], "name": r["name"],
+                         "bytes": r["size"],
+                         "op": r["fail"]["op"],
+                         "error": r["fail"]["code"],
+                         "error_domain": r["fail"].get("domain"),
+                         "why": describe_fail(r["fail"]),
+                         "attempts": r["fail"]["count"],
+                         "last_attempt": r["fail"]["last"],
+                         "retry": retry_hint(r["fail"]),
+                         "gave_up": r["fail"]["next"] == "never"}
+                        for r in sorted(rep["rejected"], key=lambda r: -r["size"])
+                    ],
+                },
                 # No data behind them: the daemon cannot read them, so they can
-                # never upload. The error is NSCocoaErrorDomain, which the FP
-                # dump does not carry - without this they look like healthy
-                # queued files. Deliberately NO bulk action offered.
+                # never upload. They fail with NSCocoaErrorDomain 256 - which
+                # the parser dropped entirely until the domain stopped being
+                # hard-coded, and which st_blocks still decides, because a
+                # missing error is not proof of a healthy file.
+                # Deliberately NO bulk action offered.
                 "broken": {
                     "files": len(rep["broken"]),
                     "bytes": sum(r["size"] for r in rep["broken"]),
@@ -1223,8 +1396,12 @@ def main():
                 # Skipped codes are reported under "skipped", not here: a rule
                 # being applied is not an error, and listing it as one is what
                 # made 15 excluded files read as 15 faults.
-                "errors": {str(k): v for k, v in data["error_counts"].items()
-                           if k not in SKIPPED_CODES},
+                # Keys are domain-qualified ("FP -2005", "Cocoa 512"): the
+                # numbers are only unique WITHIN a domain, and a bare code
+                # would merge unrelated failures under one tally.
+                "errors": {("%s %d" % k): v
+                           for k, v in data["error_counts"].items()
+                           if not (k[0] == "FP" and k[1] in SKIPPED_CODES)},
                 "on_disk": scan,
                 "archived_folders": [os.path.basename(a) for a in archived],
             }, indent=2, ensure_ascii=False))

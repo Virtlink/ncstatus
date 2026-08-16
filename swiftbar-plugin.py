@@ -45,6 +45,7 @@ FILES_PER_FOLDER = 5
 GIVEN_UP_SHOWN = 5             # abandoned files named outright, largest first
 SKIPPED_SHOWN = 5              # excluded files named before the "… N more" row
 BROKEN_SHOWN = 5               # files with no data behind them
+REJECTED_SHOWN = 5             # files whose changes the server refused
 CHUNKS_WORTH_SAYING = GB       # leaked upload staging worth a row
 CHUNKS_ALERT_BYTES = 10 * GB   # ...and worth marking the icon over
 
@@ -292,6 +293,13 @@ def main():
     files = stuck.get("file_list") or []
     if not isinstance(files, list):
         files = []
+    # Files the server HAS, whose new contents it refuses. They are in none of
+    # the other sections by construction - nothing is missing - so before this
+    # existed the whole dropdown could read green over a refused edit.
+    rej = d.get("rejected") or {}
+    rej_files = rej.get("file_list") or []
+    if not isinstance(rej_files, list):
+        rej_files = []
     archived = d.get("archived_folders") or []
     pending = d.get("pending_deletes", 0)
     cc = d.get("chunk_cache") or {}
@@ -304,6 +312,9 @@ def main():
 
     prog = d.get("progress") or {}
     state = prog.get("state", "ok")
+    # Decided by the CLI, never re-derived here: two renderers that each add up
+    # "what needs a human" their own way are two renderers that will disagree.
+    needs_you = prog.get("needs_you", gave_up)
     pct, direction = prog.get("percent"), prog.get("direction")
     eta = short_time(prog.get("eta_seconds"))
     rate = prog.get("rate_bytes_per_s")
@@ -333,7 +344,7 @@ def main():
         if eta:
             bits.append(eta)
         hurt = state == "syncing_stuck"
-        if hurt and gave_up:
+        if hurt and needs_you:
             # The one number in the bar that does not change from tick to tick,
             # and it earns the exception: it is the entire reason the icon is
             # amber and not green, and hue alone is a poor thing to have to
@@ -342,7 +353,7 @@ def main():
             # "105!" rather than "105 stuck": the word is three times the width
             # of the number and says nothing the amber icon has not already
             # said. The dropdown spells it out for anyone who needs it.
-            bits.append("%d!" % gave_up)
+            bits.append("%d!" % needs_you)
         text = " · ".join(bits) or "syncing"
         img = caution if hurt else working
         if img:
@@ -399,8 +410,17 @@ def main():
         if state == "syncing_stuck":
             # Said here as well as in the file list below, because this line is
             # next to the progress - the thing that otherwise reads as "fine".
-            emit("%d file%s will NOT be retried — the rest is still going"
-                 % (gave_up, "" if gave_up == 1 else "s"), size=12, color=AMBER)
+            # Split by KIND: "will not be retried" is false for a refused edit
+            # the daemon is still retrying hourly, and a wrong reason is worse
+            # than a vague one when the whole point is to explain the amber.
+            if gave_up:
+                emit("%d file%s will NOT be retried — the rest is still going"
+                     % (gave_up, "" if gave_up == 1 else "s"),
+                     size=12, color=AMBER)
+            if rej.get("files"):
+                emit("%d file%s changed here that the server keeps refusing"
+                     % (rej["files"], "" if rej["files"] == 1 else "s"),
+                     size=12, color=AMBER)
     elif state == "stalled":
         emit("Stalled", size=13, color=RED)
         emit("nothing has moved for %s" % (still or "a while"),
@@ -490,8 +510,38 @@ def main():
         if len(ranked) > TOP_FOLDERS:
             emit("… %d more folders" % (len(ranked) - TOP_FOLDERS),
                  size=12, color=MUTED)
+    elif rej.get("files"):
+        # True to the letter and misleading on its own: every local file IS on
+        # the server - at an older version. Green here is what let a refused
+        # edit hide behind a clean-looking dropdown.
+        emit("Every local file exists on the server", size=14, color=AMBER)
+        emit("but not every local change — see below", size=12, color=MUTED)
     else:
         emit("Everything local is on the server", size=14, color=GREEN)
+
+    # Refused updates, first of the problem sections and above broken files: it
+    # is the one where the only copy of the data is the one on this Mac, and
+    # nothing else in this dropdown reports it - the file is not missing, so
+    # every "not on server" count is legitimately zero while it sits here.
+    if rej.get("files"):
+        emit("---")
+        emit("%d change%s the server refused   %s"
+             % (rej["files"], "" if rej["files"] == 1 else "s",
+                human(rej.get("bytes"))), size=13, color=RED)
+        emit("these edits exist only on this Mac", size=11, color=MUTED)
+        for f in rej_files[:REJECTED_SHOWN]:
+            rel = os.path.join(f.get("folder", "?"), f.get("name", "?"))
+            fpath = abspath(rel)
+            emit("%s   %s" % (human(f.get("bytes")), rel), size=12,
+                 **(reveal_file(fpath) if fpath else {}))
+            if f.get("why"):
+                emit(f["why"], depth=1, size=11, color=MUTED)
+            if f.get("retry"):
+                emit("%d attempts · %s" % (f.get("attempts") or 0, f["retry"]),
+                     depth=1, size=11, color=MUTED)
+        if len(rej_files) > REJECTED_SHOWN:
+            emit("… %d more" % (len(rej_files) - REJECTED_SHOWN),
+                 size=12, color=MUTED)
 
     # Broken: no data behind the file, so it can never upload however often it
     # is retried. Red, because unlike skipped these genuinely need a human - and
@@ -575,9 +625,11 @@ def main():
         emit("---")
     if pending:
         emit("%d deletions queued to the server" % pending, size=12, color=AMBER)
+    # The key already carries its domain ("FP -2005", "Cocoa 512") - prefixing
+    # a hard-coded "FP" here mislabelled every error raised anywhere else.
     for code, count in sorted((d.get("errors") or {}).items(),
                               key=lambda kv: -kv[1]):
-        emit("%d × FP %s" % (count, code), size=12, color=AMBER)
+        emit("%d × %s" % (count, code), size=12, color=AMBER)
 
     if archived:
         emit("---")

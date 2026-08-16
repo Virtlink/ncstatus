@@ -141,7 +141,7 @@ One of five verdicts, and they are not interchangeable:
 |---|---|
 | `UP TO DATE` | Nothing queued, nothing transferring. |
 | `SYNCING` | There is a backlog and it is being worked through. |
-| `SYNCING - N STUCK` | The backlog is being worked through, but the OS has given up on `N` files in it (`next: never`). They will still be there when the rest finishes. |
+| `SYNCING - N STUCK` | The queue is being worked through, but `N` files are being left behind: the OS has given up on them (`next: never`), or the server keeps refusing their changes. They will still be there when the rest finishes. |
 | `STALLED` | There is a backlog and nothing has moved for ten minutes. |
 | `STUCK` | Nothing left in the queue is still being retried, and no transfer is running. This one will not resolve itself. |
 
@@ -198,6 +198,35 @@ macOS will not retry these. They need the underlying cause fixed and the client
 restarted. Age of the last attempt is shown, because "given up 20 hours ago" and
 "given up 20 seconds ago" mean different things.
 
+### CHANGES NOT UPLOADED
+
+```
+CHANGES NOT UPLOADED  1 file   60 KB   the server has these files, but not your edits
+       60 KB  Notes/ledger.xlsx
+      update-item → Upload rejected: the file changed on the server since it was last synced.
+      12 attempts, last 18m40s ago, next retry in 1h8min
+  the copy on the server is an older version - these changes are only here
+```
+
+The quietest way to lose work this tool knows about. The file is **on the
+server** — so it is not "not on server", it is not missing, and nothing else in
+the report has any reason to mention it — but the server will not accept its new
+contents. Usually that means the file changed on both sides and the client
+refuses to guess which version wins.
+
+Everything looks synced. The folder is complete, the file is there, and your
+edits are on one disk only.
+
+Each entry names the operation that is failing, quotes the server's own reason
+verbatim, and says how many times it has been tried and when it will be tried
+again. `no further retries` means the daemon has stopped: nothing will change
+until you act.
+
+**Fixing it is a judgement call, so the tool does not offer to.** Compare your
+copy with the one on the server, keep the version you want (saving yours
+somewhere outside the sync folder first, since it is the only copy), and let the
+other one be replaced.
+
 ### PENDING DELETES
 
 Deletions queued against the server. A large stuck number usually means a big
@@ -223,6 +252,15 @@ Apple's `NSFileProviderError` codes, with plain-English names:
 refused the operation and nothing more. Resist reading a cause into it: it is not
 reliably about capacity. In testing, a 900 MB file uploaded successfully while a
 9 MB file in the same account kept failing with `-2005`.
+
+**Errors from other domains are shown too**, prefixed with the domain, e.g.
+`Cocoa 512`. These come with a real sentence of their own, which is printed
+verbatim rather than translated — `NSFileProviderError` needs the table above
+because its messages say nothing useful; `NSCocoaErrorDomain` does not.
+
+Codes are only unique **within** a domain, which is why the prefix is not
+decoration: `Cocoa 512` and a hypothetical `FP -512` would otherwise be tallied
+as the same error.
 
 ### ARCHIVED
 
@@ -330,6 +368,10 @@ mark fills) and `STROKE` (ring weight).
     "done_bytes": 2884988507,
     "total_bytes": 3536903790,
     "gave_up": 0,                        // retries exhausted
+    "rejected": 0,                       // server refuses the new contents
+    "needs_you": 0,                      // gave_up + rejected: what the amber
+                                         // badge counts. Use this rather than
+                                         // adding the two up yourself.
     "failing": 0                         // errored, still being retried
   },
   "not_on_server": {
@@ -340,6 +382,18 @@ mark fills) and `STROKE` (ring weight).
     "file_list": [                       // individual files
       { "folder": "Projects/Foo", "name": "scene.blend",
         "bytes": 891023360, "error": -2005, "gave_up": true }
+    ]
+  },
+  "rejected": {                          // on the server, but not your edits
+    "files": 1,
+    "bytes": 61416,
+    "file_list": [
+      { "folder": "Notes", "name": "ledger.xlsx", "bytes": 61416,
+        "op": "update-item",
+        "error": 512, "error_domain": "Cocoa",
+        "why": "Upload rejected: the file changed on the server since it was last synced.",
+        "attempts": 12, "last_attempt": 1786883296,
+        "retry": "next retry in 1h17min", "gave_up": false }
     ]
   },
   "broken": {                            // no data on disk - can never upload
@@ -364,7 +418,7 @@ mark fills) and `STROKE` (ring weight).
     "bytes": 143840000000
   },
   "pending_deletes": 2057,
-  "errors": { "-2005": 2 },
+  "errors": { "FP -2005": 2, "Cocoa 512": 1 },
   "on_disk": null,                       // populated only with --scan
   "archived_folders": ["Nextcloud-… (01.01.26 12:00)"]
 }
@@ -373,13 +427,27 @@ mark fills) and `STROKE` (ring weight).
 Note `not_on_server.files` is a **count** and `not_on_server.file_list` is the
 **array** — they are separate keys on purpose.
 
+`rejected` files are the ones **the server already has, at an older version**.
+Your copy has changes; the server refuses to take them — most often because it
+changed too, and the client will not silently pick a winner. Nothing is
+*missing* anywhere, so every other section of the report is legitimately empty
+while this sits there, which is exactly what makes it easy to miss: the folder
+looks synced, the file looks synced, and the only copy of your edit is the one
+on your Mac. `error_domain` is reported alongside `error` because the code alone
+is ambiguous — `Cocoa 512` and an `FP -512` are unrelated things.
+
+`errors` keys are domain-qualified for the same reason (`"FP -2005"`,
+`"Cocoa 512"`). Before v1.3.0 only `NSFileProviderErrorDomain` codes were parsed
+at all, and anything raised elsewhere was dropped silently — which is how a
+refused upload could sit behind a `STALLED` verdict that named no file.
+
 `broken` files have a size but **no blocks allocated on disk** — the client opens
-one to upload it, finds nothing, and fails. The error it raises is in
-`NSCocoaErrorDomain`, not `NSFileProviderErrorDomain`, so it appears in **no**
-error tally and these rows would otherwise be indistinguishable from healthy
-queued files. They are also absent from the server, so the content is in neither
-place: this is a question about your files, not about your sync. No bulk action
-is offered for them on purpose.
+one to upload it, finds nothing, and fails with `NSCocoaErrorDomain 256`. They
+are also absent from the server, so the content is in neither place: this is a
+question about your files, not about your sync. The verdict is still
+`st_blocks == 0` rather than the error, because a file with no data behind it is
+broken whether or not the daemon has got round to complaining about it. No bulk
+action is offered for them on purpose.
 
 `chunk_cache` is the client's **leaked upload staging**. Large uploads are cut
 into 100 MB chunks written under the File Provider extension's container, and
