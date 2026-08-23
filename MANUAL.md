@@ -227,6 +227,63 @@ copy with the one on the server, keep the version you want (saving yours
 somewhere outside the sync folder first, since it is the only copy), and let the
 other one be replaced.
 
+#### When the entry names a file you excluded on purpose
+
+If a `CHANGES NOT UPLOADED` entry names a **backup file** — `foo.blend1`, `foo~`,
+`foo.bak` — that you deliberately put on the exclude list, the natural reading is
+that the tool is complaining about something you already decided you did not care
+about. It is not. That entry is the visible end of a mechanism that silently
+strands the *real* file, and it is the only warning you get.
+
+Applications in this family save by renaming the old version aside and writing a
+new file under the original name. From the File Provider's side that rename is an
+`update-item` on the item that carries the **server-side identity of the original
+file**. When the destination name is excluded, the client rejects it with
+`-2005 cannotSynchronize` rather than the benign `-2010 excludedFromSync` it
+correctly returns for an excluded *create* — and macOS responds to the generic
+refusal by marking the operation `permanentThrottling` / `next: never`.
+
+From there:
+
+- the rename never reaches the server, so the **original filename stays occupied**
+  there by an item whose contents are now a generation old;
+- the newly written file cannot be created under that name, and sits at
+  `pathMatching` with no server counterpart at all;
+- the server serves the previous version indefinitely, and each further save
+  strands another one;
+- and the client reports the account as fully synced the entire time.
+
+The distinguishing detail in the dump is that the stuck item's `sver:` names a
+file with the **primary** extension while its local name has the backup one:
+
+```
+<s:docID(90210) … n:"d{5}t.blend1" doc sz:6900123 …>
+ docID(90210) fields:filename|structure  sver:fileID(1234)/d{5}t.blend
+                                         ⧗throttling|⧗permanentThrottling>
+```
+
+`fields:filename|structure` — the pending operation is the rename, not a content
+upload. That is the signature.
+
+This was reported as
+[nextcloud/desktop#10645](https://github.com/nextcloud/desktop/issues/10645). The
+suggested fix is to propagate a rename into an excluded name as a server-side
+**delete** — the item has left the synced set — which frees the name, and to
+return `-2010` rather than `-2005` for any excluded-path rejection so macOS stops
+permanently throttling something it could otherwise reconcile.
+
+Until a client ships that, the durable workaround is to **stop excluding the
+backup pattern** (the rename then succeeds and the name frees normally, at the
+cost of syncing the backups), or to turn the application's backup files off so no
+rename happens at all. Note that clearing the exclude rule does not by itself
+revive already-abandoned items: `next: never` lives in `fileproviderd`, and a
+client restart may not reset it.
+
+> **Known limitation.** ncstatus prints the item's *local* name, so these entries
+> read `Foo.blend1` when the file actually at risk is `Foo.blend`. Prefer the
+> `sver:` name when acting on one. The sizes and byte totals are already correct —
+> they are read from the current file on disk — so only the names mislead.
+
 ### PENDING DELETES
 
 Deletions queued against the server. A large stuck number usually means a big
@@ -453,8 +510,10 @@ action is offered for them on purpose.
 into 100 MB chunks written under the File Provider extension's container, and
 the client does not delete them afterwards — not even after a transfer that
 succeeded, and every retry stages another copy. This is
-[nextcloud/desktop#8995](https://github.com/nextcloud/desktop/issues/8995), open
-since November 2025. It is reported **always**, not only when the queue is
+[nextcloud/desktop#8995](https://github.com/nextcloud/desktop/issues/8995) —
+reported November 2025 and **fixed in client 34.0.2** via
+[PR #10565](https://github.com/nextcloud/desktop/pull/10565), so it still affects
+34.0.1 and earlier. It is reported **always**, not only when the queue is
 empty: a third of a disk going missing is worth knowing about mid-sync too.
 Only `__fpfsdocID*` directories are counted, so the figure matches exactly what
 `ncstatus-cleanup --chunks` would remove. Measured at most once an hour when

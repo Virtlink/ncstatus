@@ -105,6 +105,39 @@ CHANGES NOT UPLOADED  1 file   60 KB   the server has these files, but not your 
 will be tried again. What to do about it is a judgement call about your data, so
 it stops there and leaves the decision to you.
 
+### The excluded-backup trap
+
+The nastiest instance of this has nothing to do with editing a file twice, and it
+is worth knowing about even if you never run this tool.
+
+Many applications save by renaming the old version aside and writing a new file
+under the original name — Blender leaves `foo.blend1`, and a whole family of Unix
+editors leave `foo~`, which the client's own bundled exclude list ships a rule
+for. If that backup name matches your exclude list, the client rejects the
+*rename* with `-2005 cannotSynchronize` instead of treating it as "this item has
+left the synced set". macOS marks the operation `next: never`.
+
+The rename never lands, so the **original filename stays occupied on the server by
+the stale item**, and the file you just saved can never be created under it. It
+sits with no server counterpart at all, indefinitely. The server keeps serving
+the previous version, every later save strands another one, and the client UI
+reports the account as fully synced throughout.
+
+Nothing looks wrong. The file is on the server, at the right path, with a
+plausible size and date. Only a byte-for-byte comparison against a fresh download
+shows that it is a generation behind — which is how it was found here, after the
+Finder and the client had both said "fine" for two days
+([nextcloud/desktop#10645](https://github.com/nextcloud/desktop/issues/10645)).
+
+The tell in `ncstatus` is a `CHANGES NOT UPLOADED` entry naming a **backup file**
+you thought was excluded. It is not noise, and it is not about the backup: the
+file at risk is the one whose name it borrowed. Do not silence these.
+
+> **Known limitation.** ncstatus prints the item's *local* name, so such an entry
+> reads `Foo.blend1` when the data actually at risk is `Foo.blend`. The dump's
+> `sver:` field carries the real server-side name and should be preferred. The
+> byte totals are already right; only the names mislead.
+
 There is also an optional **menu-bar icon** (SwiftBar) in the same five states —
 white when there is nothing to do, green while it works, amber when it works but
 is leaving files behind, red when nothing is moving at all. Click through to jump
@@ -144,8 +177,10 @@ The same tool can empty the client's **leaked upload staging**. Large uploads ar
 cut into 100 MB chunks stored under the File Provider extension's container, and
 the client never deletes them — not even after a transfer that succeeded, and
 every retry leaves another copy
-([nextcloud/desktop#8995](https://github.com/nextcloud/desktop/issues/8995), open
-since November 2025). On the machine this was written on that had reached
+([nextcloud/desktop#8995](https://github.com/nextcloud/desktop/issues/8995) —
+reported November 2025, **fixed in client 34.0.2** via
+[PR #10565](https://github.com/nextcloud/desktop/pull/10565); still present on
+34.0.1 and earlier). On the machine this was written on that had reached
 **134 GB**, a third of the disk, entirely invisible from the client. ncstatus
 reports the size whenever it is over a gigabyte, and offers to clear it only
 when the sync is idle, nothing has been staged for ten minutes, and the client is
