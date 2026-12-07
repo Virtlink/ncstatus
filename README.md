@@ -145,6 +145,10 @@ straight to the affected files in the Finder; abandoned ones are named first, so
 a handful of casualties is not buried under a thousand files that are simply
 waiting their turn.
 
+Filenames containing control characters, quotes, backslashes, or `|` are shown
+without a Finder action: those characters cannot safely be passed through
+SwiftBar's menu format.
+
 ## Read-only, and it stays that way
 
 It runs `fileproviderctl dump` and `lstat()`s. It **never opens a file**, because

@@ -127,14 +127,16 @@ def human(n):
 
 
 def clean(text):
-    # "|" separates text from parameters in SwiftBar's format, so it can never
-    # appear in a filename we echo back.
-    return str(text).replace("|", "¦")
+    # Labels occupy exactly one row and cannot introduce SwiftBar parameters.
+    return "".join(c if c.isprintable() else " " for c in str(text)).replace("|", "¦")
 
 
 def quote(value):
-    """Quote a parameter value - these paths have spaces and non-ASCII in them."""
-    return '"%s"' % str(value).replace('"', '\\"')
+    """Quote ordinary paths; disable actions for ambiguous SwiftBar syntax."""
+    value = str(value)
+    if any(not c.isprintable() or c in '"\\|' for c in value):
+        return None
+    return '"%s"' % value
 
 
 def icon(name):
@@ -161,6 +163,10 @@ def emit(text="", depth=0, **params):
     """Queue one menu row. Buffered rather than printed, because the whole menu
     gets cached verbatim and replayed on the ticks we choose not to work."""
     prefix = "--" * depth
+    # Never serialize an unsafe path or a second menu row through parameters.
+    if any(v is None or any(not c.isprintable() or c == "|" for c in str(v))
+           for v in params.values()):
+        params = {}
     if params:
         parts = " ".join("%s=%s" % (k, v) for k, v in params.items())
         LINES.append("%s%s | %s" % (prefix, clean(text), parts))
@@ -209,7 +215,8 @@ def load_cache():
             blob = json.load(fh)
     except (OSError, ValueError):
         return None
-    if not isinstance(blob, dict) or not blob.get("out"):
+    if (not isinstance(blob, dict) or blob.get("version") != 1
+            or not blob.get("out")):
         return None
     # Colours are baked into the cached text, so a render made under the other
     # appearance is not merely stale, it is unreadable. Switching themes costs
@@ -222,7 +229,7 @@ def save_cache(fast):
         os.makedirs(CACHE_DIR, exist_ok=True)
         tmp = MENU_CACHE + ".tmp"
         with open(tmp, "w") as fh:
-            json.dump({"t": time.time(), "fast": fast, "dark": DARK_NOW,
+            json.dump({"version": 1, "t": time.time(), "fast": fast, "dark": DARK_NOW,
                        "out": "\n".join(LINES)}, fh)
         os.replace(tmp, MENU_CACHE)
     except OSError:
