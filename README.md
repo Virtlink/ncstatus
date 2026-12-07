@@ -176,6 +176,8 @@ Even then it only ever moves what you tick in a list, it re-reads the file list
 at the moment you confirm rather than trusting the menu you clicked, it refuses
 anything that is not a plain file inside the sync root, and it uses the Trash —
 so a wrong selection costs a drag from the Trash, not a restore from backup.
+Symlinks and symlinked subdirectories are never candidates. After confirmation,
+cleanup checks the current skipped list and leaves replaced files alone.
 
 The same tool can empty the client's **leaked upload staging**. Large uploads are
 cut into 100 MB chunks stored under the File Provider extension's container, and

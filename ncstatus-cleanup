@@ -92,12 +92,25 @@ def resolve(root, row):
     """
     if not root:
         return None
-    path = os.path.join(root, row.get("folder", ""), row.get("name", ""))
-    path = os.path.realpath(path)
-    if not (path == os.path.realpath(root)
-            or path.startswith(os.path.realpath(root) + os.sep)):
+    root = os.path.realpath(root)
+    folder, name = row.get("folder", ""), row.get("name", "")
+    if (os.path.isabs(folder) or not name or os.path.basename(name) != name
+            or name in (".", "..")):
         return None
-    if not os.path.isfile(path) or os.path.islink(path):
+    parts = [part for part in folder.split(os.sep) if part not in ("", ".")]
+    if ".." in parts:
+        return None
+    path = root
+    try:
+        # Inspect the original components, never a realpath-resolved link target.
+        for part in parts:
+            path = os.path.join(path, part)
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                return None
+        path = os.path.join(path, name)
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+    except OSError:
         return None
     return path
 
@@ -361,9 +374,17 @@ def main():
     root, rows = read_skipped()
 
     live = []
+    identities = {}
     for r in rows:
         path = resolve(root, r)
         if path:
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            identities[path] = (info.st_dev, info.st_ino)
             live.append((r, path))
 
     if "--list" in sys.argv:
@@ -394,7 +415,7 @@ def main():
             label = "%s [%d]" % (base, n)
             n += 1
         labels.append(label)
-        by_label[label] = path
+        by_label[label] = (r, path)
 
     total = sum(r.get("bytes", 0) for r, _ in live)
     chosen = osa(
@@ -425,17 +446,30 @@ def main():
     if ok is None or "Move to Trash" not in ok:
         return 0
 
+    fresh_root, fresh_rows = read_skipped()
+    eligible = {resolve(fresh_root, row) for row in fresh_rows}
+
     import Foundation
 
     mgr = Foundation.NSFileManager.defaultManager()
     trashed, failed = 0, []
     for label in picked:
-        url = Foundation.NSURL.fileURLWithPath_(by_label[label])
+        row, path = by_label[label]
+        try:
+            if path not in eligible or resolve(root, row) != path:
+                raise OSError("no longer a skipped regular file")
+            info = os.lstat(path)
+            if (info.st_dev, info.st_ino) != identities[path]:
+                raise OSError("file was replaced while confirming")
+        except OSError as exc:
+            failed.append("%s — %s" % (os.path.basename(path), exc))
+            continue
+        url = Foundation.NSURL.fileURLWithPath_(path)
         _, _, err = mgr.trashItemAtURL_resultingItemURL_error_(url, None, None)
         if err is None:
             trashed += 1
         else:
-            failed.append("%s — %s" % (os.path.basename(by_label[label]),
+            failed.append("%s — %s" % (os.path.basename(path),
                                        err.localizedDescription()))
 
     msg = "Moved %d file%s to the Trash." % (trashed,
@@ -444,7 +478,7 @@ def main():
         msg += "\n\n%d could not be moved:\n%s" % (len(failed),
                                                    "\n".join(failed[:8]))
     note(msg, icon="stop" if failed else "note")
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
