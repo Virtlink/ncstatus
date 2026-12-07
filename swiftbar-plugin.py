@@ -28,6 +28,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -225,15 +226,24 @@ def load_cache():
 
 
 def save_cache(fast):
+    tmp = None
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
-        tmp = MENU_CACHE + ".tmp"
-        with open(tmp, "w") as fh:
+        with tempfile.NamedTemporaryFile(mode="w", prefix=".ncstatus-menu-",
+                                         dir=CACHE_DIR, delete=False) as fh:
+            tmp = fh.name
             json.dump({"version": 1, "t": time.time(), "fast": fast, "dark": DARK_NOW,
                        "out": "\n".join(LINES)}, fh)
         os.replace(tmp, MENU_CACHE)
+        tmp = None
     except OSError:
         pass          # a menu bar that cannot cache still has to render
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def open_folder(path):
