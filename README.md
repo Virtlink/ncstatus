@@ -191,6 +191,11 @@ when the sync is idle, nothing has been staged for ten minutes, and the client i
 closed. That one deletes outright rather than trashing — trashing 134 GB frees
 nothing until you empty it — which is why it names the exact directory and asks
 you to confirm.
+Cleanup rechecks sync activity after confirmation, checks modification times
+throughout each staging tree, and deletes only the unchanged candidates it
+showed. Each candidate is first moved out of the staging namespace so new
+uploads are left alone. If activity is detected after that move, the files are
+retained and their recovery path is reported.
 
 ## Install
 

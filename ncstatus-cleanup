@@ -20,8 +20,10 @@ selection costs a drag, not a restore from backup.
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -138,54 +140,82 @@ def read_state():
     return json.loads(out.stdout)
 
 
-def purge_staging(chunk_dir):
-    """Remove the upload staging directories under `chunk_dir`.
+def staging_snapshot(path):
+    """Metadata for one staging tree, without following symlinks.
 
-    (removed, bytes_freed, failures). Split out from the dialogs so the promise
-    that matters can be TESTED rather than asserted: nothing outside `chunk_dir`
-    is ever touched, whatever the directory happens to contain.
+    The root's ctime changes when quarantined; all other identity and activity
+    fields must survive that rename unchanged.
+    """
+    root = os.lstat(path)
+    if not stat.S_ISDIR(root.st_mode):
+        raise OSError("not a staging directory: %s" % path)
+    signature = {}
+    size = 0
+    newest = root.st_mtime
 
-    Three things enforce that, and none of them relies on what is in there today:
+    def remember(relative, info):
+        signature[relative] = (info.st_dev, info.st_ino, info.st_mode,
+                               info.st_size, info.st_mtime_ns,
+                               info.st_ctime_ns if relative else 0)
 
-      * only entries starting with CHUNK_PREFIX are considered at all;
-      * a symlink is skipped, never followed - so a link planted here pointing
-        into the sync folder is simply left alone;
-      * `shutil.rmtree` does not descend through symlinks either, so a link
-        NESTED inside a staging folder is unlinked, not chased. Its target is
-        untouched.
+    def fail(exc):
+        raise exc
 
-    The sync folder lives under ~/Library/CloudStorage and this lives under
-    ~/Library/Containers - disjoint trees - but the guards above are what make
-    that structural rather than merely true at the moment.
+    remember("", root)
+    for directory, dirs, files in os.walk(path, followlinks=False, onerror=fail):
+        for names in (dirs, files):
+            for name in names:
+                full = os.path.join(directory, name)
+                info = os.lstat(full)
+                remember(os.path.relpath(full, path), info)
+                newest = max(newest, info.st_mtime)
+                if names is files:
+                    size += info.st_size
+    return signature, size, newest
+
+
+def purge_staging(chunk_dir, candidates):
+    """Delete only the unchanged, quiet trees presented for confirmation.
+
+    Rename each tree out of the client's staging namespace before the final
+    checks. New uploads at the original name are never part of this deletion.
+    If activity is detected after moving a tree, retain it and report its path.
     """
     removed = freed = 0
     failed = []
-    try:
-        entries = sorted(os.listdir(chunk_dir))
-    except OSError as exc:
-        return 0, 0, ["%s: %s" % (chunk_dir, exc)]
-
-    for entry in entries:
-        if not entry.startswith(CHUNK_PREFIX):
+    for entry, expected in candidates.items():
+        if not entry.startswith(CHUNK_PREFIX) or os.path.basename(entry) != entry:
             continue
         full = os.path.join(chunk_dir, entry)
-        if os.path.islink(full) or os.path.dirname(full) != chunk_dir:
-            continue
+        quarantine = None
         try:
-            size = sum(os.lstat(os.path.join(dp, f)).st_size
-                       for dp, _dn, fn in os.walk(full, followlinks=False)
-                       for f in fn)
-        except OSError:
-            size = 0
-        try:
-            if os.path.isdir(full):
-                shutil.rmtree(full)
-            else:
-                os.remove(full)
+            if client_running():
+                failed.append("Nextcloud restarted — remaining staging left alone")
+                break
+            current, size, newest = staging_snapshot(full)
+            if current != expected or time.time() - newest < CHUNK_QUIET_FOR:
+                failed.append("%s — staging changed or is still active" % entry)
+                continue
+            quarantine = tempfile.mkdtemp(prefix=".ncstatus-cleanup-", dir=chunk_dir)
+            held = os.path.join(quarantine, "staging")
+            os.rename(full, held)
+            current, size, newest = staging_snapshot(held)
+            if (client_running() or current != expected
+                    or time.time() - newest < CHUNK_QUIET_FOR):
+                failed.append("Staging became active; retained at %s" % held)
+                continue
+            shutil.rmtree(held)
             removed += 1
             freed += size
         except OSError as exc:
-            failed.append("%s — %s" % (entry, exc))
+            failed.append("%s — %s%s" % (
+                entry, exc, " (retained at %s)" % quarantine if quarantine else ""))
+        finally:
+            if quarantine:
+                try:
+                    os.rmdir(quarantine)  # Only empty quarantines; never discard retained data.
+                except OSError:
+                    pass
     return removed, freed, failed
 
 
@@ -229,10 +259,8 @@ def clean_chunks(list_only=False):
              % (age, CHUNK_QUIET_FOR // 60), icon="stop")
         return 1
 
-    # Gate 4: the client must not be running. `state == "ok"` says the queue is
-    # empty NOW; it cannot promise the extension will not start staging a new
-    # upload halfway through a delete that takes a while over 130 GB. Quitting
-    # first removes the race rather than narrowing it.
+    # A running client can stage new data even when the queue was just idle.
+    # Check again after confirmation and for every quarantined candidate.
     if not list_only and client_running():
         answer = osa(
             'display dialog %s with title %s '
@@ -258,6 +286,18 @@ def clean_chunks(list_only=False):
 
     try:
         entries = sorted(os.listdir(CHUNK_DIR))
+        candidates = {}
+        for entry in entries:
+            full = os.path.join(CHUNK_DIR, entry)
+            if (not entry.startswith(CHUNK_PREFIX) or os.path.islink(full)
+                    or not os.path.isdir(full)):
+                continue
+            signature, _, newest = staging_snapshot(full)
+            if time.time() - newest < CHUNK_QUIET_FOR:
+                note("Staging was recently modified — nothing was removed.",
+                     icon="stop")
+                return 1
+            candidates[entry] = signature
     except OSError as exc:
         note("Could not read the staging directory:\n\n%s" % exc, icon="stop")
         return 1
@@ -297,14 +337,21 @@ def clean_chunks(list_only=False):
     if ok is None or "Execute" not in ok:
         return 0
 
-    removed, freed, failed = purge_staging(CHUNK_DIR)
+    # Dialogs can remain open indefinitely. Neither their original state nor
+    # their original list is authority to delete newly staged data.
+    fresh = read_state()
+    if ((fresh.get("progress") or {}).get("state") != "ok"
+            or client_running()):
+        note("Nextcloud became active — nothing was removed.", icon="stop")
+        return 1
+    removed, freed, failed = purge_staging(CHUNK_DIR, candidates)
 
     msg = "Removed %d staging folders, freeing %s." % (removed, human(freed))
     if failed:
         msg += "\n\n%d could not be removed:\n%s" % (len(failed),
                                                      "\n".join(failed[:6]))
     note(msg, icon="stop" if failed else "note")
-    return 0
+    return 1 if failed else 0
 
 
 def main():
